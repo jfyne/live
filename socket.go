@@ -17,6 +17,7 @@ import (
 
 const (
 	// maxMessageBufferSize the maximum number of messages per socket in a buffer.
+	// More than that wait in the backlog of the socket.
 	maxMessageBufferSize = 16
 
 	// cookieSocketID name for a cookie which holds the current socket ID.
@@ -44,6 +45,9 @@ type Socket struct {
 	uploads       UploadContext
 
 	selfChan chan socketSelfOp
+
+	// backlog holds messages that don't fit in msgs.
+	backlog backlog
 }
 
 // Render executes the template, computes a diff against the previous render,
@@ -204,9 +208,7 @@ func (s *Socket) Send(event string, data any, options ...EventConfig) error {
 			return fmt.Errorf("could not configure event: %w", err)
 		}
 	}
-	select {
-	case s.msgs <- msg:
-	default:
+	if _, overflowed := s.backlog.send(s.msgs, msg); overflowed {
 		go s.closeSlow()
 	}
 	return nil

@@ -6,14 +6,6 @@
         display: flex;
         align-items: center;
     }
-
-    .task {
-        display: flex;
-        align-items: center;
-    }
-    .task .done {
-        text-decoration: line-through;
-    }
 </style>
 
 <h1>Upload .pngs less than a MB</h1>
@@ -43,7 +35,7 @@
     <fieldset>
         <input type="submit"
         {{ if or .Uploads.HasErrors (not (index .Uploads "photos" ))}}
-        disabled="true"
+        disabled
         {{ end }}
         >
     </fieldset>

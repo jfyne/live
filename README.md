@@ -26,13 +26,16 @@ Discord server is [here](https://discord.gg/TuMNaXJMUG).
 
 - [Alpinejs](https://github.com/jfyne/live/tree/master/examples/alpine)
 - [Buttons](https://github.com/jfyne/live/tree/master/examples/buttons)
+- [Chart](https://github.com/jfyne/live/tree/master/examples/chart)
 - [Chat](https://github.com/jfyne/live/tree/master/examples/chat)
 - [Clock](https://github.com/jfyne/live/tree/master/examples/clock)
 - [Clocks](https://github.com/jfyne/live/tree/master/examples/clocks)
 - [Cluster](https://github.com/jfyne/live/tree/master/examples/cluster)
 - [Error](https://github.com/jfyne/live/tree/master/examples/error)
 - [Pagination](https://github.com/jfyne/live/tree/master/examples/pagination)
+- [Prefill](https://github.com/jfyne/live/tree/master/examples/prefill)
 - [Todo](https://github.com/jfyne/live/tree/master/examples/todo)
+- [Uploads](https://github.com/jfyne/live/tree/master/examples/uploads)
 
 #### Live components
 

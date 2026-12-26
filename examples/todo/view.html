@@ -35,9 +35,9 @@
 </form>
 
 {{ range $t := .Assigns.Tasks }}
-<span class="task">
+<div class="task">
     <input live-click="done" live-value-id="{{$t.ID}}" type="checkbox" {{ if $t.Complete }}checked{{end}}><pre {{ if $t.Complete }}class="done"{{end}}>{{$t.Name}}</pre>
-</span>
+</div>
 {{ end }}
 
 {{ end }}

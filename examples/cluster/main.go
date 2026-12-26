@@ -3,31 +3,45 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"log"
 	"log/slog"
 	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
 
-	"github.com/jfyne/live"
-	"github.com/jfyne/live/examples/chat"
 	"gocloud.dev/pubsub"
 	_ "gocloud.dev/pubsub/mempubsub"
+
+	"github.com/jfyne/live"
+	"github.com/jfyne/live/examples"
+	"github.com/jfyne/live/examples/chat"
 )
 
-const app = "chat-app"
+const (
+	app      = "chat-app"
+	topicURL = "mem://broadcast"
+)
 
 type CloudTransport struct {
-	topic *pubsub.Topic
+	topicURL string
+	topic    *pubsub.Topic
 }
 
-func NewCloudTransport(ctx context.Context) (*CloudTransport, error) {
-	topic, err := pubsub.OpenTopic(ctx, "mem://broadcast")
+func NewCloudTransport(ctx context.Context, topicURL string) (*CloudTransport, error) {
+	topic, err := pubsub.OpenTopic(ctx, topicURL)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("open topic %q: %w", topicURL, err)
 	}
 	return &CloudTransport{
-		topic: topic,
+		topicURL: topicURL,
+		topic:    topic,
 	}, nil
+}
+
+func (c *CloudTransport) Shutdown(ctx context.Context) error {
+	return c.topic.Shutdown(ctx)
 }
 
 func (c *CloudTransport) Publish(ctx context.Context, topic string, msg live.Event) error {
@@ -44,60 +58,91 @@ func (c *CloudTransport) Publish(ctx context.Context, topic string, msg live.Eve
 }
 
 func (c *CloudTransport) Listen(ctx context.Context, p *live.PubSub) error {
-	sub, err := pubsub.OpenSubscription(ctx, "mem://broadcast")
+	sub, err := pubsub.OpenSubscription(ctx, c.topicURL)
 	if err != nil {
 		return fmt.Errorf("could not open subscription: %w", err)
 	}
+	defer sub.Shutdown(context.Background())
+
 	for {
 		msg, err := sub.Receive(ctx)
 		if err != nil {
-			log.Printf("receive message failed: %v", err)
-			break
+			if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+				return nil
+			}
+			return fmt.Errorf("receive message failed: %w", err)
 		}
 
 		var t live.TransportMessage
 		if err := json.Unmarshal(msg.Body, &t); err != nil {
-			log.Printf("malformed message received: %v", err)
+			slog.Error("malformed pubsub message received", "err", err)
+			msg.Ack()
 			continue
 		}
 		p.Receive(t.Topic, t.Msg)
 		msg.Ack()
 	}
-	return fmt.Errorf("stopped receiving messages")
+}
+
+func newClusterMux(ctx context.Context, topic string) (http.Handler, *CloudTransport, error) {
+	// Create three instances of the same handler to show how they can all
+	// receive the same broadcast messages across a PubSub transport.
+	nodes := make([]*live.Engine, 3)
+	for i := range nodes {
+		h, err := chat.NewHandler()
+		if err != nil {
+			return nil, nil, err
+		}
+		nodes[i] = live.NewHttpHandler(ctx, h)
+	}
+
+	transport, err := NewCloudTransport(ctx, topic)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	ps := live.NewPubSub(ctx, transport)
+	for _, node := range nodes {
+		ps.Subscribe(app, node)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		http.Redirect(w, r, "/one", http.StatusFound)
+	})
+	mux.Handle("/one", nodes[0])
+	mux.Handle("/two", nodes[1])
+	mux.Handle("/three", nodes[2])
+	mux.Handle("/live.js", live.Javascript{})
+	mux.Handle("/auto.js.map", live.JavascriptMap{})
+
+	return mux, transport, nil
+}
+
+func run(ctx context.Context) error {
+	mux, transport, err := newClusterMux(ctx, topicURL)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := transport.Shutdown(context.Background()); err != nil {
+			slog.Error("transport shutdown failed", "err", err)
+		}
+	}()
+
+	slog.Info("cluster endpoints", "one", "/one", "two", "/two", "three", "/three")
+	return examples.Serve(ctx, ":8080", mux)
 }
 
 func main() {
-	// Here we are creating three of the same handler to show
-	// how they can all receive the same broadcast messages.
-	chat1 := live.NewHttpHandler(context.Background(), chat.NewHandler())
-	chat2 := live.NewHttpHandler(context.Background(), chat.NewHandler())
-	chat3 := live.NewHttpHandler(context.Background(), chat.NewHandler())
-
-	ctx := context.Background()
-
-	// We use the cloud transport defined above, which is
-	// simulating a pub sub type system in memory.
-	t, err := NewCloudTransport(ctx)
-	if err != nil {
-		log.Fatal(err)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx); err != nil {
+		slog.Error("server error", "err", err)
+		os.Exit(1)
 	}
-
-	// Create the pubsub instance.
-	pubsub := live.NewPubSub(ctx, t)
-
-	// Now subscribe each handler to the same "topic", this
-	// will then set them up to receive broadcasted events
-	// from each other.
-	pubsub.Subscribe(app, chat1)
-	pubsub.Subscribe(app, chat2)
-	pubsub.Subscribe(app, chat3)
-
-	// Run the server.
-	http.Handle("/one", chat1)
-	http.Handle("/two", chat2)
-	http.Handle("/three", chat3)
-	http.Handle("/live.js", live.Javascript{})
-	http.Handle("/auto.js.map", live.JavascriptMap{})
-	slog.Info("server", "link", "http://localhost:8080")
-	http.ListenAndServe(":8080", nil)
 }

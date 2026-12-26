@@ -2,29 +2,32 @@ package main
 
 import (
 	"context"
-	"html/template"
-	"log"
+	_ "embed"
+	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/jfyne/live"
+	"github.com/jfyne/live/examples"
 )
 
-const (
-	tick = "tick"
-)
+const tick = "tick"
+
+//go:embed view.html
+var viewHTML string
 
 type clock struct {
 	Time time.Time
 }
 
-func newClock(s *live.Socket) *clock {
-	c, ok := s.Assigns().(*clock)
+func clockFromSocket(s *live.Socket) clock {
+	c, ok := s.Assigns().(clock)
 	if !ok {
-		return &clock{
-			Time: time.Now(),
-		}
+		return clock{Time: time.Now()}
 	}
 	return c
 }
@@ -33,53 +36,76 @@ func (c clock) FormattedTime() string {
 	return c.Time.Format("15:04:05")
 }
 
-func mount(ctx context.Context, s *live.Socket) (any, error) {
-	// Take the socket data and tranform it into our view model if it is
-	// available.
-	c := newClock(s)
-
-	// If we are mouting the websocket connection, trigger the first tick
-	// event.
-	if s.Connected() {
-		go func() {
-			time.Sleep(1 * time.Second)
-			s.Self(ctx, tick, time.Now())
-		}()
-	}
-	return c, nil
-}
-
-func main() {
-	t, err := template.ParseFiles("root.html", "clock/view.html")
+func newHandler(tickInterval time.Duration) (*live.Handler, error) {
+	t, err := examples.ParseTemplates(viewHTML)
 	if err != nil {
-		log.Fatal(err)
+		return nil, err
 	}
 
 	h := live.NewHandler(live.WithTemplateRenderer(t))
 
-	// Set the mount function for this handler.
-	h.MountHandler = mount
+	h.MountHandler = func(ctx context.Context, s *live.Socket) (any, error) {
+		// Transform the socket data into our view model if available.
+		c := clockFromSocket(s)
 
-	// Server side events.
-
-	// tick event updates the clock every second.
-	h.HandleSelf(tick, func(ctx context.Context, s *live.Socket, d any) (any, error) {
-		// Get our model
-		c := newClock(s)
-		// Update the time.
-		c.Time = d.(time.Time)
-		// Send ourselves another tick in a second.
-		go func(sock *live.Socket) {
-			time.Sleep(1 * time.Second)
-			sock.Self(ctx, tick, time.Now())
-		}(s)
+		// When mounting the websocket connection, start a single ticker that
+		// stops when the connection context is canceled.
+		if s.Connected() {
+			go func() {
+				ticker := time.NewTicker(tickInterval)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case now := <-ticker.C:
+						if err := s.Self(ctx, tick, now); err != nil {
+							return
+						}
+					}
+				}
+			}()
+		}
 		return c, nil
+	}
+
+	// tick event updates the clock on each tick.
+	h.HandleSelf(tick, func(ctx context.Context, s *live.Socket, d any) (any, error) {
+		now, ok := d.(time.Time)
+		if !ok {
+			return s.Assigns(), fmt.Errorf("expected time.Time for tick, got %T", d)
+		}
+		return clock{Time: now}, nil
 	})
 
-	// Run the server.
-	http.Handle("/", live.NewHttpHandler(context.Background(), h))
-	http.Handle("/live.js", live.Javascript{})
-	http.Handle("/auto.js.map", live.JavascriptMap{})
-	slog.Info("server", "link", "http://localhost:8080")
-	http.ListenAndServe(":8080", nil)
+	return h, nil
+}
+
+func newMux(ctx context.Context, tickInterval time.Duration) (http.Handler, error) {
+	h, err := newHandler(tickInterval)
+	if err != nil {
+		return nil, err
+	}
+	mux := http.NewServeMux()
+	mux.Handle("/", live.NewHttpHandler(ctx, h))
+	mux.Handle("/live.js", live.Javascript{})
+	mux.Handle("/auto.js.map", live.JavascriptMap{})
+	return mux, nil
+}
+
+func run(ctx context.Context) error {
+	mux, err := newMux(ctx, time.Second)
+	if err != nil {
+		return err
+	}
+	return examples.Serve(ctx, ":8080", mux)
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx); err != nil {
+		slog.Error("server error", "err", err)
+		os.Exit(1)
+	}
 }

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -110,4 +111,54 @@ func TestEventsDroppedWhenMountFails(t *testing.T) {
 		t.Error("event was handled without a mount")
 	case <-time.After(50 * time.Millisecond):
 	}
+}
+
+func TestMountFailureWithoutMessageDoesNotLeakGoroutine(t *testing.T) {
+	h := NewHandler()
+	h.MountHandler = func(ctx context.Context, s *Socket) (any, error) {
+		return nil, errors.New("no")
+	}
+	h.RenderHandler = func(ctx context.Context, rc *RenderContext) (io.Reader, error) {
+		return strings.NewReader("<html><body>page</body></html>"), nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	server := httptest.NewServer(NewHttpHandler(ctx, h))
+	defer func() {
+		server.CloseClientConnections()
+		server.Close()
+		cancel()
+	}()
+
+	baseline := runtime.NumGoroutine()
+	const conns = 30
+	for range conns {
+		conn, _, err := websocket.Dial(t.Context(), "ws"+strings.TrimPrefix(server.URL, "http"), &websocket.DialOptions{
+			HTTPHeader: http.Header{"Cookie": {cookieSocketID + "=one"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		readCtx, readCancel := context.WithTimeout(t.Context(), 5*time.Second)
+		for {
+			if _, _, err := conn.Read(readCtx); err != nil {
+				if readCtx.Err() != nil {
+					readCancel()
+					_ = conn.CloseNow()
+					t.Fatal("connection was not closed")
+				}
+				break
+			}
+		}
+		readCancel()
+		_ = conn.CloseNow()
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if runtime.NumGoroutine()-baseline < 10 {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Errorf("goroutines grew from %d to %d after %d failed mounts", baseline, runtime.NumGoroutine(), conns)
 }

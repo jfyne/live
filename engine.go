@@ -522,6 +522,9 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 	e.AddSocket(sock)
 	defer e.DeleteSocket(sock)
 
+	wsCtx, wsCancel := context.WithCancel(ctx)
+	defer wsCancel()
+
 	// Internal errors.
 	internalErrors := make(chan error)
 
@@ -533,56 +536,78 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 
 	// Handle events coming from the websocket connection.
 	go func() {
+		sendInternalErr := func(err error) bool {
+			select {
+			case internalErrors <- err:
+				return true
+			case <-wsCtx.Done():
+				return false
+			}
+		}
+		sendEventErr := func(ee ErrorEvent) bool {
+			select {
+			case eventErrors <- ee:
+				return true
+			case <-wsCtx.Done():
+				return false
+			}
+		}
 		for {
-			t, d, err := c.Read(ctx)
+			t, d, err := c.Read(wsCtx)
 			if err != nil {
-				internalErrors <- err
-				break
+				sendInternalErr(err)
+				return
 			}
 			select {
 			case <-mounted:
-			case <-ctx.Done():
+			case <-wsCtx.Done():
 				return
 			}
 			switch t {
 			case websocket.MessageText:
 				var m Event
 				if err := json.Unmarshal(d, &m); err != nil {
-					internalErrors <- err
-					break
+					sendInternalErr(err)
+					return
 				}
 				switch m.T {
 				case EventParams:
-					if err := e.CallParams(ctx, sock, m); err != nil {
+					if err := e.CallParams(wsCtx, sock, m); err != nil {
 						switch {
 						case errors.Is(err, ErrNoEventHandler):
 							slog.Error("event params error", "event", m, "err", err)
 						default:
-							eventErrors <- ErrorEvent{Source: m, Err: err.Error()}
+							if !sendEventErr(ErrorEvent{Source: m, Err: err.Error()}) {
+								return
+							}
 						}
 					}
 				default:
-					if err := e.CallEvent(ctx, m.T, sock, m); err != nil {
+					if err := e.CallEvent(wsCtx, m.T, sock, m); err != nil {
 						switch {
 						case errors.Is(err, ErrNoEventHandler):
 							slog.Error("event default error", "event", m, "err", err)
 						default:
-							eventErrors <- ErrorEvent{Source: m, Err: err.Error()}
+							if !sendEventErr(ErrorEvent{Source: m, Err: err.Error()}) {
+								return
+							}
 						}
 					}
 				}
-				if err := sock.Render(ctx); err != nil {
-					internalErrors <- fmt.Errorf("socket handle error: %w", err)
+				if err := sock.Render(wsCtx); err != nil {
+					if !sendInternalErr(fmt.Errorf("socket handle error: %w", err)) {
+						return
+					}
 				}
 				if err := sock.Send(EventAck, nil, WithID(m.ID)); err != nil {
-					internalErrors <- fmt.Errorf("socket send error: %w", err)
+					if !sendInternalErr(fmt.Errorf("socket send error: %w", err)) {
+						return
+					}
 				}
 			case websocket.MessageBinary:
 				slog.Warn("binary messages unhandled")
 			}
 		}
-		close(internalErrors)
-		close(eventErrors)
 	}()
 
 	// Run mount again now that eh socket is connected, passing true indicating

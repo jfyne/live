@@ -205,6 +205,38 @@ func TestInsignificantWhitespace(t *testing.T) {
 	}
 }
 
+func TestTextWhitespaceChange(t *testing.T) {
+	for _, d := range []diffTest{
+		{
+			root:     "<pre>  indented</pre>",
+			proposed: "<pre>    indented</pre>",
+			patches: []Patch{
+				{Anchor: "_l_0_1_0", Action: Replace, HTML: `<pre _l_0_1_0="">    indented</pre>`},
+			},
+		},
+		{
+			root:     "<textarea>line</textarea>",
+			proposed: "<textarea>line\n</textarea>",
+			patches: []Patch{
+				{Anchor: "_l_0_1_0", Action: Replace, HTML: "<textarea _l_0_1_0=\"\">line\n</textarea>"},
+			},
+		},
+		{
+			root:     "<p>one<b>two</b></p>",
+			proposed: "<p>one <b>two</b></p>",
+			patches: []Patch{
+				{Anchor: "_l_0_1_0", Action: Replace, HTML: `<p _l_0_1_0="">one <b _l_0_1_0_1="">two</b></p>`},
+			},
+		},
+		{
+			root:     "<div> same </div>",
+			proposed: "<div> same </div>",
+		},
+	} {
+		runDiffTest(d, t)
+	}
+}
+
 func TestLiveUpdate(t *testing.T) {
 	tests := []diffTest{
 		{

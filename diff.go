@@ -4,9 +4,9 @@ import (
 	"bytes"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 
-	"github.com/google/go-cmp/cmp"
 	"golang.org/x/net/html"
 )
 
@@ -44,6 +44,9 @@ func newAnchorGenerator() anchorGenerator {
 
 // inc increment the current index.
 func (n anchorGenerator) inc() anchorGenerator {
+	if len(n.idx) == 0 {
+		return anchorGenerator{idx: []int{1}}
+	}
 	o := make([]int, len(n.idx))
 	copy(o, n.idx)
 	o[len(o)-1]++
@@ -59,15 +62,16 @@ func (n anchorGenerator) level() anchorGenerator {
 }
 
 func (n anchorGenerator) String() string {
-	out := liveAnchorPrefix
+	var sb strings.Builder
+	sb.WriteString(liveAnchorPrefix)
 	for _, i := range n.idx {
 		if i == liveAnchorSep {
-			out += "_"
+			sb.WriteByte('_')
 		} else {
-			out += fmt.Sprintf("%d", i)
+			sb.WriteString(strconv.Itoa(i))
 		}
 	}
-	return out
+	return sb.String()
 }
 
 // Patch a location in the frontend dom.
@@ -106,10 +110,6 @@ func Diff(current, proposed *html.Node) ([]Patch, error) {
 			if err := html.Render(&buf, p.Node); err != nil {
 				return nil, fmt.Errorf("failed to render patch: %w", err)
 			}
-		} else {
-			if _, err := buf.WriteString(""); err != nil {
-				return nil, fmt.Errorf("failed to render blank patch: %w", err)
-			}
 		}
 
 		output[idx] = Patch{
@@ -146,42 +146,40 @@ func diffTrees(current, proposed *html.Node) []patch {
 }
 
 func anchorTree(root *html.Node, id anchorGenerator) {
-	// Check this node.
-	if root.NextSibling != nil {
-		anchorTree(root.NextSibling, id.inc())
-	}
-	if root.FirstChild != nil {
-		anchorTree(root.FirstChild, id.level())
-	}
-
-	if nodeRelevant(root) && !hasAnchor(root) {
-		root.Attr = append(root.Attr, html.Attribute{Key: id.String()})
+	for node := root; node != nil; node = node.NextSibling {
+		if node.FirstChild != nil {
+			anchorTree(node.FirstChild, id.level())
+		}
+		if nodeRelevant(node) && !hasAnchor(node) {
+			node.Attr = append(node.Attr, html.Attribute{Key: id.String()})
+		}
+		id = id.inc()
 	}
 }
 
 func shapeTree(root *html.Node) {
-	// Check this node.
-	if root.NextSibling != nil {
-		shapeTree(root.NextSibling)
-	}
-	if root.FirstChild != nil {
-		shapeTree(root.FirstChild)
-	}
-
-	// Live is rendering this DOM tree so indicate that it has done so
-	// so that the client side knows to attempt to connect.
-	if root.Type == html.ElementNode && root.Data == "body" {
-		if !hasAttr(root, LiveRendered) {
-			root.Attr = append(root.Attr, html.Attribute{Key: LiveRendered})
+	for node := root; node != nil; {
+		next := node.NextSibling
+		if node.FirstChild != nil {
+			shapeTree(node.FirstChild)
 		}
-	}
 
-	debugNodeLog("checking", root)
-	if !nodeRelevant(root) {
-		if root.Parent != nil {
-			debugNodeLog("removingNode", root)
-			root.Parent.RemoveChild(root)
+		// Live is rendering this DOM tree so indicate that it has done so
+		// so that the client side knows to attempt to connect.
+		if node.Type == html.ElementNode && node.Data == "body" {
+			if !hasAttr(node, LiveRendered) {
+				node.Attr = append(node.Attr, html.Attribute{Key: LiveRendered})
+			}
 		}
+
+		debugNodeLog("checking", node)
+		if !nodeRelevant(node) {
+			if node.Parent != nil {
+				debugNodeLog("removingNode", node)
+				node.Parent.RemoveChild(node)
+			}
+		}
+		node = next
 	}
 }
 
@@ -247,7 +245,8 @@ func (d *differ) compareNodes(oldNode, newNode *html.Node, parentAnchor string) 
 	newChildren := generateNodeList(newNode.FirstChild)
 	oldChildren := generateNodeList(oldNode.FirstChild)
 
-	if d.updateNode == nil && replaceable(newNode) && textMoved(oldChildren, newChildren) {
+	if d.updateNode == nil && replaceable(newNode) && textChanged(oldChildren, newChildren) {
+		d.updateNode, d.updateModifier = savedNode, savedModifier
 		return append(patches, d.generatePatch(newNode, parentAnchor, Replace))
 	}
 
@@ -265,14 +264,20 @@ func (d *differ) compareNodes(oldNode, newNode *html.Node, parentAnchor string) 
 	return patches
 }
 
-// textMoved reports if a text node was added, removed, or swapped with another
-// type of node. Text has no anchor in the browser, so a patch can't target it.
-func textMoved(oldChildren, newChildren []*html.Node) bool {
+// textChanged reports if a relevant text node was added, removed, swapped with
+// another type of node, or had its content changed. Text has no anchor in the
+// browser, so a patch can only update it by replacing its parent.
+func textChanged(oldChildren, newChildren []*html.Node) bool {
 	isText := func(nodes []*html.Node, i int) bool {
 		return i < len(nodes) && nodes[i].Type == html.TextNode && nodeRelevant(nodes[i])
 	}
 	for i := range max(len(oldChildren), len(newChildren)) {
-		if isText(oldChildren, i) != isText(newChildren, i) {
+		oldText := isText(oldChildren, i)
+		newText := isText(newChildren, i)
+		if oldText != newText {
+			return true
+		}
+		if oldText && oldChildren[i].Data != newChildren[i].Data {
 			return true
 		}
 	}
@@ -338,16 +343,18 @@ func (d *differ) liveUpdateCheck(node *html.Node) {
 		if attr.Key != "live-update" {
 			continue
 		}
-		d.updateNode = node
-
 		switch attr.Val {
 		case "replace":
+			d.updateNode = node
 			d.updateModifier = Replace
 		case "ignore":
+			d.updateNode = node
 			d.updateModifier = Noop
 		case "append":
+			d.updateNode = node
 			d.updateModifier = Append
 		case "prepend":
+			d.updateNode = node
 			d.updateModifier = Prepend
 		}
 		break
@@ -385,26 +392,25 @@ func nodeRelevant(node *html.Node) bool {
 
 // nodeEqual check if one node is equal to another.
 func nodeEqual(oldNode *html.Node, newNode *html.Node) bool {
-	// Type check
-	if oldNode.Type != newNode.Type {
+	// Type and namespace check
+	if oldNode.Type != newNode.Type || oldNode.Namespace != newNode.Namespace {
 		return false
 	}
 	if len(oldNode.Attr) != len(newNode.Attr) {
 		return false
 	}
-	// Deep attr check
+	// Attribute check
 	for _, c := range newNode.Attr {
 		found := false
 		for _, l := range oldNode.Attr {
-			if cmp.Equal(c, l) {
+			if c == l {
 				found = true
 				break
 			}
 		}
-		if found {
-			continue
+		if !found {
+			return false
 		}
-		return false
 	}
 	// Data check. White space counts, as it shows in a <pre>, in a <textarea>,
 	// with the CSS white-space property and next to inline elements.
@@ -433,10 +439,10 @@ func generateNodeList(node *html.Node) []*html.Node {
 // getFirstSibling takes a node and finds the "first" node in the sibling
 // list.
 func getFirstSibling(node *html.Node) *html.Node {
-	if node.PrevSibling == nil {
-		return node
+	for node.PrevSibling != nil {
+		node = node.PrevSibling
 	}
-	return getFirstSibling(node.PrevSibling)
+	return node
 }
 
 func debugNodeLog(msg string, node *html.Node) {

@@ -3,6 +3,7 @@ package live
 import (
 	"bytes"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -519,6 +520,775 @@ func BenchmarkDiff(b *testing.B) {
 	for n := 0; n < b.N; n++ {
 		diffTrees(root, root)
 	}
+}
+
+func TestPatchString(t *testing.T) {
+	tests := []struct {
+		patch Patch
+		want  string
+	}{
+		{Patch{Anchor: "_l_0", Action: Noop, HTML: "<div></div>"}, "_l_0 NO <div></div>"},
+		{Patch{Anchor: "_l_0", Action: Replace, HTML: "<p>x</p>"}, "_l_0 RE <p>x</p>"},
+		{Patch{Anchor: "_l_0", Action: Append, HTML: "<li>a</li>"}, "_l_0 AP <li>a</li>"},
+		{Patch{Anchor: "_l_0", Action: Prepend, HTML: "<li>b</li>"}, "_l_0 PR <li>b</li>"},
+		{Patch{Anchor: "_l_0", Action: Sync, HTML: "<html></html>"}, "_l_0 SY <html></html>"},
+		{Patch{Anchor: "_l_0", Action: PatchAction(99), HTML: "x"}, "_l_0  x"},
+	}
+	for _, tc := range tests {
+		if got := tc.patch.String(); got != tc.want {
+			t.Errorf("Patch(%v).String() = %q, want %q", tc.patch, got, tc.want)
+		}
+	}
+}
+
+func TestAnchorGenerator(t *testing.T) {
+	empty := newAnchorGenerator()
+	if got := empty.String(); got != "_l" {
+		t.Errorf("empty.String() = %q, want _l", got)
+	}
+	if got := empty.inc().String(); got != "_l1" {
+		t.Errorf("empty.inc().String() = %q, want _l1", got)
+	}
+
+	child := empty.level()
+	if got := child.String(); got != "_l_0" {
+		t.Errorf("child.String() = %q, want _l_0", got)
+	}
+	sibling := child.inc()
+	if got := sibling.String(); got != "_l_1" {
+		t.Errorf("sibling.String() = %q, want _l_1", got)
+	}
+	// Verify immutability of prior generator.
+	if got := child.String(); got != "_l_0" {
+		t.Errorf("child mutated to %q, want _l_0", got)
+	}
+
+	deep := sibling.level()
+	for range 12 {
+		deep = deep.inc()
+	}
+	if got := deep.String(); got != "_l_1_12" {
+		t.Errorf("deep.String() = %q, want _l_1_12", got)
+	}
+}
+
+func TestDiffNilAndHelpers(t *testing.T) {
+	if patches, err := Diff(nil, nil); err != nil || len(patches) != 0 {
+		t.Fatalf("Diff(nil, nil) = %v, %v; want empty, nil", patches, err)
+	}
+	shapeTree(nil)
+	anchorTree(nil, newAnchorGenerator())
+	if got := generateNodeList(nil); len(got) != 0 {
+		t.Errorf("generateNodeList(nil) = %v, want empty", got)
+	}
+	if got := findAnchor(&html.Node{Type: html.ElementNode, Data: "div"}); got != "" {
+		t.Errorf("findAnchor without anchor = %q, want empty", got)
+	}
+
+	// Direct compareNodes nil branches (relevant and irrelevant nodes).
+	d := &differ{}
+	ws := &html.Node{Type: html.TextNode, Data: "   \n\t  "}
+	el := &html.Node{Type: html.ElementNode, Data: "p", Attr: []html.Attribute{{Key: "_l_0"}}}
+	if got := d.compareNodes(nil, nil, "_l_p"); len(got) != 0 {
+		t.Errorf("compareNodes(nil, nil) = %v, want empty", got)
+	}
+	if got := d.compareNodes(nil, ws, "_l_p"); len(got) != 0 {
+		t.Errorf("compareNodes(nil, ws) = %v, want empty", got)
+	}
+	if got := d.compareNodes(ws, nil, "_l_p"); len(got) != 0 {
+		t.Errorf("compareNodes(ws, nil) = %v, want empty", got)
+	}
+	if got := d.compareNodes(nil, el, "_l_p"); len(got) != 1 || got[0].Action != Append || got[0].Anchor != "_l_p" {
+		t.Errorf("compareNodes(nil, el) = %v, want Append to _l_p", got)
+	}
+	if got := d.compareNodes(el, nil, "_l_p"); len(got) != 1 || got[0].Action != Replace || got[0].Node != nil || got[0].Anchor != "_l_0" {
+		t.Errorf("compareNodes(el, nil) = %v, want Replace nil at _l_0", got)
+	}
+
+	// getFirstSibling from first, middle, and last sibling.
+	parent := &html.Node{Type: html.ElementNode, Data: "div"}
+	n1 := &html.Node{Type: html.ElementNode, Data: "a"}
+	n2 := &html.Node{Type: html.ElementNode, Data: "b"}
+	n3 := &html.Node{Type: html.ElementNode, Data: "c"}
+	parent.AppendChild(n1)
+	parent.AppendChild(n2)
+	parent.AppendChild(n3)
+	for _, start := range []*html.Node{n1, n2, n3} {
+		if got := getFirstSibling(start); got != n1 {
+			t.Errorf("getFirstSibling(%s) = %s, want a", start.Data, got.Data)
+		}
+	}
+}
+
+func TestNodeEqual(t *testing.T) {
+	el := func(ns, data string, attrs ...html.Attribute) *html.Node {
+		return &html.Node{Type: html.ElementNode, Namespace: ns, Data: data, Attr: attrs}
+	}
+	tests := []struct {
+		name string
+		a, b *html.Node
+		want bool
+	}{
+		{
+			name: "equal elements with reordered attrs",
+			a:    el("", "div", html.Attribute{Key: "id", Val: "1"}, html.Attribute{Key: "class", Val: "x"}),
+			b:    el("", "div", html.Attribute{Key: "class", Val: "x"}, html.Attribute{Key: "id", Val: "1"}),
+			want: true,
+		},
+		{
+			name: "type mismatch",
+			a:    el("", "div"),
+			b:    &html.Node{Type: html.TextNode, Data: "div"},
+			want: false,
+		},
+		{
+			name: "namespace mismatch",
+			a:    el("", "svg"),
+			b:    el("svg", "svg"),
+			want: false,
+		},
+		{
+			name: "attr length mismatch",
+			a:    el("", "div", html.Attribute{Key: "id", Val: "1"}),
+			b:    el("", "div"),
+			want: false,
+		},
+		{
+			name: "attr key mismatch",
+			a:    el("", "div", html.Attribute{Key: "id", Val: "1"}),
+			b:    el("", "div", html.Attribute{Key: "name", Val: "1"}),
+			want: false,
+		},
+		{
+			name: "attr val mismatch",
+			a:    el("", "div", html.Attribute{Key: "id", Val: "1"}),
+			b:    el("", "div", html.Attribute{Key: "id", Val: "2"}),
+			want: false,
+		},
+		{
+			name: "attr namespace mismatch",
+			a:    el("", "use", html.Attribute{Namespace: "xlink", Key: "href", Val: "#a"}),
+			b:    el("", "use", html.Attribute{Namespace: "", Key: "href", Val: "#a"}),
+			want: false,
+		},
+		{
+			name: "boolean attr equal",
+			a:    el("", "input", html.Attribute{Key: "disabled"}),
+			b:    el("", "input", html.Attribute{Key: "disabled"}),
+			want: true,
+		},
+		{
+			name: "text whitespace differs",
+			a:    &html.Node{Type: html.TextNode, Data: "hi"},
+			b:    &html.Node{Type: html.TextNode, Data: "hi "},
+			want: false,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := nodeEqual(tc.a, tc.b); got != tc.want {
+				t.Errorf("nodeEqual() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTagAttributesAndSpecialElements(t *testing.T) {
+	tests := []struct {
+		name string
+		tt   diffTest
+	}{
+		{
+			name: "tag rename",
+			tt: diffTest{
+				root:     `<div>hello</div>`,
+				proposed: `<span>hello</span>`,
+				patches:  []Patch{{Anchor: "_l_0_1_0", Action: Replace, HTML: `<span _l_0_1_0="">hello</span>`}},
+			},
+		},
+		{
+			name: "reordered attributes produce no patch",
+			tt: diffTest{
+				root:     `<div id="1" class="a" data-x="y">hi</div>`,
+				proposed: `<div data-x="y" class="a" id="1">hi</div>`,
+			},
+		},
+		{
+			name: "attribute added",
+			tt: diffTest{
+				root:     `<input type="text">`,
+				proposed: `<input type="text" disabled>`,
+				patches:  []Patch{{Anchor: "_l_0_1_0", Action: Replace, HTML: `<input type="text" disabled="" _l_0_1_0=""/>`}},
+			},
+		},
+		{
+			name: "attribute removed",
+			tt: diffTest{
+				root:     `<input type="text" disabled>`,
+				proposed: `<input type="text">`,
+				patches:  []Patch{{Anchor: "_l_0_1_0", Action: Replace, HTML: `<input type="text" _l_0_1_0=""/>`}},
+			},
+		},
+		{
+			name: "void elements",
+			tt: diffTest{
+				root:     `<div><br><img src="a.png"></div>`,
+				proposed: `<div><br><img src="b.png"></div>`,
+				patches:  []Patch{{Anchor: "_l_0_1_0_1", Action: Replace, HTML: `<img src="b.png" _l_0_1_0_1=""/>`}},
+			},
+		},
+		{
+			name: "head title and meta",
+			tt: diffTest{
+				root:     `<html><head><title>Old</title><meta name="d" content="1"></head><body></body></html>`,
+				proposed: `<html><head><title>New</title><meta name="d" content="2"></head><body></body></html>`,
+				patches: []Patch{
+					{Anchor: "_l_0_0_0", Action: Replace, HTML: `<title _l_0_0_0="">New</title>`},
+					{Anchor: "_l_0_0_1", Action: Replace, HTML: `<meta name="d" content="2" _l_0_0_1=""/>`},
+				},
+			},
+		},
+		{
+			name: "html entities",
+			tt: diffTest{
+				root:     `<p>a &amp; b</p>`,
+				proposed: `<p>a &lt; b &gt; c</p>`,
+				patches:  []Patch{{Anchor: "_l_0_1_0", Action: Replace, HTML: `<p _l_0_1_0="">a &lt; b &gt; c</p>`}},
+			},
+		},
+		{
+			name: "pre and textarea multiline whitespace",
+			tt: diffTest{
+				root:     "<pre>\n\nline 1\n  line 2</pre><textarea>a\nb</textarea>",
+				proposed: "<pre>\n\nline 1\n    line 2</pre><textarea>a\nb\n</textarea>",
+				patches: []Patch{
+					{Anchor: "_l_0_1_0", Action: Replace, HTML: "<pre _l_0_1_0=\"\">\n\nline 1\n    line 2</pre>"},
+					{Anchor: "_l_0_1_1", Action: Replace, HTML: "<textarea _l_0_1_1=\"\">a\nb\n</textarea>"},
+				},
+			},
+		},
+		{
+			name: "svg namespace element",
+			tt: diffTest{
+				root:     `<svg width="10"><circle r="3"></circle></svg>`,
+				proposed: `<svg width="10"><circle r="5"></circle></svg>`,
+				patches:  []Patch{{Anchor: "_l_0_1_0_0", Action: Replace, HTML: `<circle r="5" _l_0_1_0_0=""></circle>`}},
+			},
+		},
+		{
+			name: "direct body text change",
+			tt: diffTest{
+				root:     `<html><body>hello</body></html>`,
+				proposed: `<html><body>world</body></html>`,
+				patches:  []Patch{{Anchor: "_l_0_1", Action: Replace, HTML: `<body live-rendered="" _l_0_1="">world</body>`}},
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			runDiffTest(tc.tt, t)
+		})
+	}
+}
+
+func TestTextChangedNoDuplicatePatches(t *testing.T) {
+	tests := []struct {
+		name string
+		tt   diffTest
+	}{
+		{
+			name: "multiple text nodes and element change emit single parent replace",
+			tt: diffTest{
+				root:     `<p>a<b>1</b>c</p>`,
+				proposed: `<p>A<b>2</b>C</p>`,
+				patches:  []Patch{{Anchor: "_l_0_1_0", Action: Replace, HTML: `<p _l_0_1_0="">A<b _l_0_1_0_1="">2</b>C</p>`}},
+			},
+		},
+		{
+			name: "leading text change with removed trailing sibling emits single parent replace",
+			tt: diffTest{
+				root:     `<p>a<b>1</b><i>2</i></p>`,
+				proposed: `<p>b<b>1</b></p>`,
+				patches:  []Patch{{Anchor: "_l_0_1_0", Action: Replace, HTML: `<p _l_0_1_0="">b<b _l_0_1_0_1="">1</b></p>`}},
+			},
+		},
+		{
+			name: "unchanged text still patches only changed child element",
+			tt: diffTest{
+				root:     `<p>same <b>old</b></p>`,
+				proposed: `<p>same <b>new</b></p>`,
+				patches:  []Patch{{Anchor: "_l_0_1_0_1", Action: Replace, HTML: `<b _l_0_1_0_1="">new</b>`}},
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			runDiffTest(tc.tt, t)
+		})
+	}
+}
+
+func TestLiveUpdateEdgeCases(t *testing.T) {
+	tests := []struct {
+		name string
+		tt   diffTest
+	}{
+		{
+			name: "unknown live-update value behaves like normal element",
+			tt: diffTest{
+				root:     `<div live-update="bogus"><p>old</p></div>`,
+				proposed: `<div live-update="bogus"><p>new</p></div>`,
+				patches:  []Patch{{Anchor: "_l_0_1_0_0", Action: Replace, HTML: `<p _l_0_1_0_0="">new</p>`}},
+			},
+		},
+		{
+			name: "empty live-update value behaves like normal element",
+			tt: diffTest{
+				root:     `<div live-update=""><p>old</p></div>`,
+				proposed: `<div live-update=""><p>new</p></div>`,
+				patches:  []Patch{{Anchor: "_l_0_1_0_0", Action: Replace, HTML: `<p _l_0_1_0_0="">new</p>`}},
+			},
+		},
+		{
+			name: "unknown live-update inside append inherits outer append",
+			tt: diffTest{
+				root:     `<div live-update="append"><div live-update="unknown"><p>old</p></div></div>`,
+				proposed: `<div live-update="append"><div live-update="unknown"><p>new</p></div></div>`,
+				patches:  []Patch{{Anchor: "_l_0_1_0", Action: Append, HTML: `<p _l_0_1_0_0_0="">new</p>`}},
+			},
+		},
+		{
+			name: "nested ignore inside append does not leak to sibling or parent",
+			tt: diffTest{
+				root:     `<div live-update="append"><section live-update="ignore"><p>a</p></section><section><p>b</p></section></div>`,
+				proposed: `<div live-update="append"><section live-update="ignore"><p>A</p></section><section><p>B</p></section></div>`,
+				patches: []Patch{
+					{Anchor: "_l_0_1_0_0", Action: Noop, HTML: `<p _l_0_1_0_0_0="">A</p>`},
+					{Anchor: "_l_0_1_0", Action: Append, HTML: `<p _l_0_1_0_1_0="">B</p>`},
+				},
+			},
+		},
+		{
+			name: "nested replace inside ignore overrides ignore locally only",
+			tt: diffTest{
+				root:     `<div live-update="ignore"><section live-update="replace"><p>a</p></section><section><p>b</p></section></div>`,
+				proposed: `<div live-update="ignore"><section live-update="replace"><p>A</p></section><section><p>B</p></section></div>`,
+				patches: []Patch{
+					{Anchor: "_l_0_1_0_0", Action: Replace, HTML: `<p _l_0_1_0_0_0="">A</p>`},
+					{Anchor: "_l_0_1_0", Action: Noop, HTML: `<p _l_0_1_0_1_0="">B</p>`},
+				},
+			},
+		},
+		{
+			name: "nested prepend inside append does not leak",
+			tt: diffTest{
+				root:     `<div live-update="append"><ul live-update="prepend"><li>a</li></ul><ul><li>b</li></ul></div>`,
+				proposed: `<div live-update="append"><ul live-update="prepend"><li>A</li></ul><ul><li>B</li></ul></div>`,
+				patches: []Patch{
+					{Anchor: "_l_0_1_0_0", Action: Prepend, HTML: `<li _l_0_1_0_0_0="">A</li>`},
+					{Anchor: "_l_0_1_0", Action: Append, HTML: `<li _l_0_1_0_1_0="">B</li>`},
+				},
+			},
+		},
+		{
+			name: "multiple children added to append container",
+			tt: diffTest{
+				root:     `<ul live-update="append"><li>1</li></ul>`,
+				proposed: `<ul live-update="append"><li>1</li><li>2</li><li>3</li></ul>`,
+				patches: []Patch{
+					{Anchor: "_l_0_1_0", Action: Append, HTML: `<li _l_0_1_0_1="">2</li>`},
+					{Anchor: "_l_0_1_0", Action: Append, HTML: `<li _l_0_1_0_2="">3</li>`},
+				},
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			runDiffTest(tc.tt, t)
+		})
+	}
+}
+
+func TestWideAndDeepTrees(t *testing.T) {
+	// 500-sibling list: mutate head, middle, tail, append, and truncate.
+	buildList := func(items []int) string {
+		var sb strings.Builder
+		sb.WriteString("<ul>")
+		for _, n := range items {
+			fmt.Fprintf(&sb, "<li>%d</li>", n)
+		}
+		sb.WriteString("</ul>")
+		return sb.String()
+	}
+
+	base := make([]int, 500)
+	for i := range base {
+		base[i] = i
+	}
+	mutated := slices.Clone(base)
+	mutated[0] = 9000
+	mutated[250] = 9250
+	mutated[499] = 9499
+	mutated = append(mutated, 500, 501)
+	assertRoundTrip(t, buildList(base), buildList(mutated))
+	assertRoundTrip(t, buildList(mutated), buildList(base[:495]))
+
+	// 50-level deep nesting.
+	buildDeep := func(leaf string) string {
+		var sb strings.Builder
+		for range 50 {
+			sb.WriteString("<div>")
+		}
+		sb.WriteString(leaf)
+		for range 50 {
+			sb.WriteString("</div>")
+		}
+		return sb.String()
+	}
+	assertRoundTrip(t, buildDeep("old"), buildDeep("new"))
+}
+
+func TestDiffPatchApplicationRoundTrip(t *testing.T) {
+	pairs := [][2]string{
+		{`<div>Hello</div>`, `<div>World</div>`},
+		{`<div>Hello</div>`, `<div></div>`},
+		{`<div></div>`, `<div>Hello</div>`},
+		{`<p>a</p>`, `<p><b>a</b></p>`},
+		{`<p><b>a</b></p>`, `<p>a</p>`},
+		{`<p>a<b>1</b>c</p>`, `<p>A<b>2</b>C</p>`},
+		{`<ul><li>1</li><li>2</li><li>3</li></ul>`, `<ul><li>2</li></ul>`},
+		{`<ul><li>2</li></ul>`, `<ul><li>1</li><li>2</li><li>3</li></ul>`},
+		{`<form><input type="text"/><input type="submit"/></form>`, `<form><div class="err">bad</div><input type="text" value="x"/><input type="submit"/></form>`},
+		{`<table><tbody><tr><td>1</td><td>a</td></tr><tr><td>2</td><td>b</td></tr></tbody></table>`, `<table><tbody><tr><td colspan="2">empty</td></tr></tbody></table>`},
+		{`<html><head><title>A</title></head><body><p>1</p></body></html>`, `<html><head><title>B</title><meta name="x" content="1"></head><body><p>2</p><footer>f</footer></body></html>`},
+		{`<html><body>old</body></html>`, `<html><body>new</body></html>`},
+		{`<pre>  a\nb</pre>`, `<pre>    a\nb\n</pre>`},
+		{`<p>one<b>two</b></p>`, `<p>one <b>two</b></p>`},
+		{`<svg width="10"><circle r="1"></circle></svg>`, `<svg width="20"><rect width="2" height="3"></rect></svg>`},
+	}
+	for i, pair := range pairs {
+		t.Run(fmt.Sprintf("case_%d", i), func(t *testing.T) {
+			assertRoundTrip(t, pair[0], pair[1])
+		})
+	}
+}
+
+func TestSequentialMultiStepRenders(t *testing.T) {
+	renders := []string{
+		`<html><head><title>Todos (0)</title></head><body><h1>Todos</h1><form id="f"><input name="t" type="text"/></form><ul></ul></body></html>`,
+		`<html><head><title>Todos (1)</title></head><body><h1>Todos</h1><form id="f"><div class="err">too short</div><input name="t" type="text"/></form><ul></ul></body></html>`,
+		`<html><head><title>Todos (1)</title></head><body><h1>Todos</h1><form id="f"><input name="t" type="text"/></form><ul><li>buy milk</li></ul></body></html>`,
+		`<html><head><title>Todos (2)</title></head><body><h1>Todos</h1><form id="f"><input name="t" type="text"/></form><ul><li class="done">buy milk</li><li>walk dog</li></ul></body></html>`,
+		`<html><head><title>Todos (0)</title></head><body><h1>Todos</h1><form id="f"><input name="t" type="text"/></form><ul></ul><p>All done!</p></body></html>`,
+	}
+
+	current, err := html.Parse(strings.NewReader(renders[0]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	shapeTree(current)
+	anchorTree(current, newAnchorGenerator())
+
+	for i := 1; i < len(renders); i++ {
+		proposed, err := html.Parse(strings.NewReader(renders[i]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		shapeTree(proposed)
+
+		// Keep a snapshot of current to apply patches against (simulating browser DOM).
+		browserDOM := cloneRenderedDoc(t, current)
+
+		patches, err := Diff(current, proposed)
+		if err != nil {
+			t.Fatalf("step %d Diff error: %v", i, err)
+		}
+		applyPatches(t, browserDOM, patches)
+
+		got := canonicalHTML(t, browserDOM)
+		want := canonicalHTML(t, proposed)
+		if got != want {
+			t.Fatalf("step %d mismatch\npatches: %v\ngot:  %s\nwant: %s", i, patches, got, want)
+		}
+		current = proposed
+	}
+}
+
+func FuzzDiff(f *testing.F) {
+	seeds := [][2]string{
+		{`<div>Hello</div>`, `<div>World</div>`},
+		{`<p>a</p>`, `<p></p>`},
+		{`<p></p>`, `<p><b>x</b></p>`},
+		{`<p>a<b>1</b>c</p>`, `<p>A<b>2</b>C</p>`},
+		{`<ul><li>1</li><li>2</li></ul>`, `<ul><li>3</li></ul>`},
+		{`<div id="a" class="b">x</div>`, `<span class="c">y</span>`},
+		{`<pre>  indented</pre>`, `<pre>    indented</pre>`},
+		{`<html><head><title>1</title></head><body><p>a</p></body></html>`, `<html><head><title>2</title></head><body><div>b</div></body></html>`},
+		{`<div live-update="append"><p>1</p></div>`, `<div live-update="append"><p>2</p></div>`},
+		{`<!-- comment --><p>a</p>`, `<p>b</p>`},
+	}
+	for _, s := range seeds {
+		f.Add(s[0], s[1])
+	}
+	f.Fuzz(func(t *testing.T, a, b string) {
+		rootNode, err := html.Parse(strings.NewReader(a))
+		if err != nil {
+			return
+		}
+		proposedNode, err := html.Parse(strings.NewReader(b))
+		if err != nil {
+			return
+		}
+		shapeTree(rootNode)
+		shapeTree(proposedNode)
+		browserDOM := cloneRenderedDoc(t, rootNode)
+		anchorTree(browserDOM, newAnchorGenerator())
+
+		patches, err := Diff(rootNode, proposedNode)
+		if err != nil {
+			t.Fatalf("Diff returned error: %v", err)
+		}
+		for _, p := range patches {
+			_ = p.String()
+		}
+
+		if canRoundTrip(rootNode) && canRoundTrip(proposedNode) && !bodyDirectTextDiffers(rootNode, proposedNode) {
+			applyPatches(t, browserDOM, patches)
+			got := canonicalHTML(t, browserDOM)
+			want := canonicalHTML(t, proposedNode)
+			if got != want {
+				t.Fatalf("round-trip mismatch\na=%q\nb=%q\npatches=%v\ngot=%q\nwant=%q", a, b, patches, got, want)
+			}
+		}
+	})
+}
+
+func assertRoundTrip(t *testing.T, rootHTML, proposedHTML string) {
+	t.Helper()
+	rootNode, err := html.Parse(strings.NewReader(rootHTML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	proposedNode, err := html.Parse(strings.NewReader(proposedHTML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	shapeTree(rootNode)
+	shapeTree(proposedNode)
+	anchorTree(rootNode, newAnchorGenerator())
+	browserDOM := cloneRenderedDoc(t, rootNode)
+
+	patches, err := Diff(rootNode, proposedNode)
+	if err != nil {
+		t.Fatalf("Diff error: %v", err)
+	}
+	applyPatches(t, browserDOM, patches)
+
+	got := canonicalHTML(t, browserDOM)
+	want := canonicalHTML(t, proposedNode)
+	if got != want {
+		t.Errorf("round-trip mismatch\npatches: %v\ngot:  %s\nwant: %s", patches, got, want)
+	}
+}
+
+func cloneRenderedDoc(t *testing.T, doc *html.Node) *html.Node {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := html.Render(&buf, doc); err != nil {
+		t.Fatal(err)
+	}
+	cloned, err := html.Parse(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cloned
+}
+
+func findNodeByAnchor(node *html.Node, anchor string) *html.Node {
+	if node == nil || anchor == "" {
+		return nil
+	}
+	for _, a := range node.Attr {
+		if a.Key == anchor {
+			return node
+		}
+	}
+	for c := node.FirstChild; c != nil; c = c.NextSibling {
+		if found := findNodeByAnchor(c, anchor); found != nil {
+			return found
+		}
+	}
+	return nil
+}
+
+func parsePatchFragment(t *testing.T, htmlStr string, ctxNode *html.Node) *html.Node {
+	t.Helper()
+	trimmed := strings.TrimSpace(htmlStr)
+	if ctxNode != nil && ctxNode.Type == html.ElementNode {
+		nodes, err := html.ParseFragment(strings.NewReader(trimmed), ctxNode)
+		if err == nil && len(nodes) > 0 {
+			return nodes[0]
+		}
+	}
+	doc, err := html.Parse(strings.NewReader(trimmed))
+	if err != nil {
+		t.Fatalf("parse patch fragment %q: %v", trimmed, err)
+	}
+	return doc
+}
+
+func applyPatches(t *testing.T, doc *html.Node, patches []Patch) {
+	t.Helper()
+	for _, p := range patches {
+		target := findNodeByAnchor(doc, p.Anchor)
+		if target == nil {
+			continue
+		}
+		switch p.Action {
+		case Noop:
+		case Replace:
+			if p.HTML == "" {
+				if target.Parent != nil {
+					target.Parent.RemoveChild(target)
+				}
+				continue
+			}
+			if target.Type == html.ElementNode && target.Data == "body" {
+				parsed, err := html.Parse(strings.NewReader(p.HTML))
+				if err != nil {
+					t.Fatalf("parse body patch %q: %v", p.HTML, err)
+				}
+				newBody := findTag(parsed, "body")
+				if newBody != nil && target.Parent != nil {
+					target.Parent.InsertBefore(detachNode(newBody), target)
+					target.Parent.RemoveChild(target)
+				}
+				continue
+			}
+			frag := parsePatchFragment(t, p.HTML, target.Parent)
+			if target.Parent != nil {
+				target.Parent.InsertBefore(frag, target)
+				target.Parent.RemoveChild(target)
+			}
+		case Append:
+			frag := parsePatchFragment(t, p.HTML, target)
+			target.AppendChild(frag)
+		case Prepend:
+			frag := parsePatchFragment(t, p.HTML, target)
+			if target.FirstChild != nil {
+				target.InsertBefore(frag, target.FirstChild)
+			} else {
+				target.AppendChild(frag)
+			}
+		}
+	}
+}
+
+func detachNode(n *html.Node) *html.Node {
+	if n.Parent != nil {
+		n.Parent.RemoveChild(n)
+	}
+	return n
+}
+
+func findTag(node *html.Node, tag string) *html.Node {
+	if node == nil {
+		return nil
+	}
+	if node.Type == html.ElementNode && node.Data == tag {
+		return node
+	}
+	for c := node.FirstChild; c != nil; c = c.NextSibling {
+		if found := findTag(c, tag); found != nil {
+			return found
+		}
+	}
+	return nil
+}
+
+func canonicalHTML(t *testing.T, doc *html.Node) string {
+	t.Helper()
+	cloned := cloneRenderedDoc(t, doc)
+	stripAnchorsAndSortAttrs(cloned)
+	var buf bytes.Buffer
+	if err := html.Render(&buf, cloned); err != nil {
+		t.Fatal(err)
+	}
+	return buf.String()
+}
+
+func stripAnchorsAndSortAttrs(node *html.Node) {
+	if node == nil {
+		return
+	}
+	if len(node.Attr) > 0 {
+		filtered := make([]html.Attribute, 0, len(node.Attr))
+		for _, a := range node.Attr {
+			if strings.HasPrefix(a.Key, liveAnchorPrefix) {
+				continue
+			}
+			filtered = append(filtered, a)
+		}
+		slices.SortFunc(filtered, func(a, b html.Attribute) int {
+			if c := strings.Compare(a.Namespace, b.Namespace); c != 0 {
+				return c
+			}
+			if c := strings.Compare(a.Key, b.Key); c != 0 {
+				return c
+			}
+			return strings.Compare(a.Val, b.Val)
+		})
+		node.Attr = filtered
+	}
+	for c := node.FirstChild; c != nil; c = c.NextSibling {
+		stripAnchorsAndSortAttrs(c)
+	}
+}
+
+func canRoundTrip(node *html.Node) bool {
+	if node == nil {
+		return true
+	}
+	// Skip trees with comments, live-update, raw text/foreign/template/table-foster edge
+	// cases, or pre-existing _l attributes where fragment round-trip differs from Diff.
+	if node.Type == html.CommentNode || node.Type == html.DoctypeNode {
+		return false
+	}
+	if node.Type == html.ElementNode {
+		switch node.Data {
+		case "script", "style", "template", "noscript", "iframe", "noembed", "noframes", "xmp", "textarea", "pre", "plaintext", "title", "frameset":
+			return false
+		}
+		for _, a := range node.Attr {
+			if a.Key == "live-update" || strings.HasPrefix(a.Key, liveAnchorPrefix) {
+				return false
+			}
+		}
+	}
+	for c := node.FirstChild; c != nil; c = c.NextSibling {
+		if !canRoundTrip(c) {
+			return false
+		}
+	}
+	return true
+}
+
+func bodyDirectTextDiffers(a, b *html.Node) bool {
+	ba, bb := findTag(a, "body"), findTag(b, "body")
+	if ba == nil || bb == nil {
+		return false
+	}
+	ac, bc := generateNodeList(ba.FirstChild), generateNodeList(bb.FirstChild)
+	isText := func(nodes []*html.Node, i int) bool {
+		return i < len(nodes) && nodes[i].Type == html.TextNode && nodeRelevant(nodes[i])
+	}
+	for i := range max(len(ac), len(bc)) {
+		at, bt := isText(ac, i), isText(bc, i)
+		if at != bt {
+			return true
+		}
+	}
+	return false
 }
 
 func runDiffTest(tt diffTest, t *testing.T) {

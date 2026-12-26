@@ -528,6 +528,9 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 	// Event errors.
 	eventErrors := make(chan ErrorEvent)
 
+	// Closed once the handler has mounted. Events that arrive earlier wait.
+	mounted := make(chan struct{})
+
 	// Handle events coming from the websocket connection.
 	go func() {
 		for {
@@ -535,6 +538,11 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 			if err != nil {
 				internalErrors <- err
 				break
+			}
+			select {
+			case <-mounted:
+			case <-ctx.Done():
+				return
 			}
 			switch t {
 			case websocket.MessageText:
@@ -600,6 +608,7 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 	if err := sock.Render(ctx); err != nil {
 		return fmt.Errorf("socket render error: %w", err)
 	}
+	close(mounted)
 
 	// Send events to the websocket connection.
 	for {

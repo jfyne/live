@@ -26,16 +26,15 @@ class LiveHandler {
                 if (this.isWired(element) == true) {
                     return;
                 }
-                const params = GetParams(element as HTMLElement);
                 element.addEventListener(this.event, (e) => {
+                    const fn = this.handler(
+                        element as HTMLFormElement,
+                        GetParams(element as HTMLElement)
+                    );
                     if (this.limiter.hasDebounce(element)) {
-                        this.limiter.debounce(
-                            element,
-                            e,
-                            this.handler(element as HTMLFormElement, params)
-                        );
+                        this.limiter.debounce(element, e, fn);
                     } else {
-                        this.handler(element as HTMLFormElement, params)(e);
+                        fn(e);
                     }
                 });
                 element.addEventListener("ack", (_) => {
@@ -51,12 +50,13 @@ class LiveHandler {
                 if (this.isWired(element) === true) {
                     return;
                 }
-                const params = GetParams(element as HTMLElement);
-                window.addEventListener(
-                    this.event,
-                    this.handler(element as HTMLElement, params)
-                );
-                window.addEventListener("ack", (_) => {
+                window.addEventListener(this.event, (e) => {
+                    this.handler(
+                        element as HTMLElement,
+                        GetParams(element as HTMLElement)
+                    )(e);
+                });
+                element.addEventListener("ack", (_) => {
                     element.classList.remove(`${this.attribute}-loading`);
                 });
             });
@@ -112,14 +112,26 @@ export class KeyHandler extends LiveHandler {
 
 class Limiter {
     private debounceAttr = "live-debounce";
-    private debounceEvent: any;
+    private state = new WeakMap<
+        Element,
+        { timer?: any; pending?: () => void; blurBound?: boolean }
+    >();
 
     public hasDebounce(element: Element): boolean {
         return element.hasAttribute(this.debounceAttr);
     }
 
     public debounce(element: Element, e: Event, fn: EventListener) {
-        clearTimeout(this.debounceEvent);
+        let existing = this.state.get(element);
+        if (existing === undefined) {
+            existing = {};
+            this.state.set(element, existing);
+        }
+        const entry = existing;
+        if (entry.timer !== undefined) {
+            clearTimeout(entry.timer);
+            entry.timer = undefined;
+        }
         if (!this.hasDebounce(element)) {
             fn(e);
             return;
@@ -130,15 +142,30 @@ class Limiter {
             return;
         }
         if (debounce === "blur") {
-            this.debounceEvent = fn;
-            element.addEventListener("blur", () => {
-                this.debounceEvent();
-            });
+            entry.pending = () => {
+                fn(e);
+            };
+            if (!entry.blurBound) {
+                entry.blurBound = true;
+                element.addEventListener("blur", () => {
+                    const pending = entry.pending;
+                    if (pending !== undefined) {
+                        entry.pending = undefined;
+                        pending();
+                    }
+                });
+            }
             return;
         }
-        this.debounceEvent = setTimeout(() => {
+        const ms = parseInt(debounce, 10);
+        if (isNaN(ms)) {
             fn(e);
-        }, parseInt(debounce));
+            return;
+        }
+        entry.timer = setTimeout(() => {
+            entry.timer = undefined;
+            fn(e);
+        }, ms);
     }
 }
 
@@ -288,9 +315,12 @@ class Change {
         document
             .querySelectorAll(`form[${this.attribute}]`)
             .forEach((element: Element) => {
-                element.addEventListener("ack", (_) => {
-                    element.classList.remove(`${this.attribute}-loading`);
-                });
+                if (!element.hasAttribute(`${this.attribute}-form-wired`)) {
+                    element.setAttribute(`${this.attribute}-form-wired`, "");
+                    element.addEventListener("ack", (_) => {
+                        element.classList.remove(`${this.attribute}-loading`);
+                    });
+                }
                 forms.push(element);
                 element
                     .querySelectorAll(`input,select,textarea`)
@@ -299,8 +329,13 @@ class Change {
                     });
             });
         forms.forEach((element: Element) => {
+            const id = element.getAttribute("id");
+            if (!id) {
+                return;
+            }
+            const escaped = id.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
             document
-                .querySelectorAll(`[form=${element.getAttribute("id")}]`)
+                .querySelectorAll(`[form="${escaped}"]`)
                 .forEach((childElement) => {
                     this.addEvent(element, childElement);
                 });

@@ -202,8 +202,8 @@ export class EventDispatch {
 
     private static getElementHooks(element: Element): Hook | null {
         const val = LiveElement.hook(element as HTMLElement);
-        if (val === null) {
-            return val;
+        if (val === null || !this.hooks || !(val in this.hooks)) {
+            return null;
         }
         return this.hooks[val];
     }
@@ -216,8 +216,14 @@ export class EventDispatch {
         if (f === undefined) {
             return;
         }
-        const pushEvent = (e: LiveEvent) => {
-            Socket.send(e);
+        const pushEvent = (
+            e: LiveEvent | { t: string; d?: any; i?: number }
+        ) => {
+            if (e instanceof LiveEvent) {
+                Socket.send(e);
+                return;
+            }
+            Socket.send(new LiveEvent(e.t, e.d, e.i));
         };
         const handleEvent = (e: string, cb: (d: any) => void) => {
             if (!(e in this.eventHandlers)) {

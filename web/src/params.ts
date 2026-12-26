@@ -33,7 +33,7 @@ export function GetParams(element?: HTMLElement): Params {
         if (!attrs[i].name.startsWith("live-value-")) {
             continue;
         }
-        output[attrs[i].name.split("live-value-")[1]] = attrs[i].value;
+        output[attrs[i].name.slice("live-value-".length)] = attrs[i].value;
     }
     return output;
 }

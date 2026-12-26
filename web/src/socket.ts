@@ -36,7 +36,7 @@ export class Socket {
         // Older servers only set a cookie, which all tabs share.
         const value = `; ${document.cookie}`;
         const parts = value.split(`; ${privateSocketID}=`);
-        if (parts && parts.length === 2) {
+        if (parts && parts.length >= 2) {
             const val = parts.pop()
             if (!val) {
                 return ""
@@ -119,7 +119,8 @@ export class Socket {
                     Events.rewire();
                     break;
                 case "params":
-                    UpdateURLParams(`${window.location.pathname}?${e.data}`);
+                    const query = e.data ? `?${e.data}` : "";
+                    UpdateURLParams(`${window.location.pathname}${query}`);
                     break;
                 case "redirect":
                     window.location.replace(e.data);

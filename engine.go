@@ -100,8 +100,11 @@ type engineGetSocket struct {
 }
 
 type engineDeleteSocket struct {
-	ID   SocketID
-	resp chan struct{}
+	ID SocketID
+	// release frees the ID. Until then it stays in use, although the socket
+	// can no longer be found.
+	release bool
+	resp    chan struct{}
 }
 
 type engineIterateSockets struct {
@@ -110,10 +113,13 @@ type engineIterateSockets struct {
 
 func (e *Engine) operate(ctx context.Context) {
 	socketMap := map[SocketID]*Socket{}
+	// IDs of sockets that are being deleted.
+	deleting := map[SocketID]bool{}
 	for {
 		select {
 		case op := <-e.addSocketC:
-			if _, inUse := socketMap[op.Socket.ID()]; inUse && op.unique {
+			_, inUse := socketMap[op.Socket.ID()]
+			if op.unique && (inUse || deleting[op.Socket.ID()]) {
 				op.resp <- false
 				continue
 			}
@@ -127,7 +133,12 @@ func (e *Engine) operate(ctx context.Context) {
 			}
 			op.resp <- s
 		case op := <-e.deleteSocketC:
-			delete(socketMap, op.ID)
+			if op.release {
+				delete(deleting, op.ID)
+			} else {
+				delete(socketMap, op.ID)
+				deleting[op.ID] = true
+			}
 			op.resp <- struct{}{}
 		case op := <-e.iterateSocketsC:
 			op.resp <- slices.Collect(maps.Values(socketMap))
@@ -271,17 +282,25 @@ func (e *Engine) GetSocket(ID SocketID) (*Socket, error) {
 
 // DeleteSocket remove a socket from the engine.
 func (e *Engine) DeleteSocket(sock *Socket) {
+	e.deleteSocket(sock.ID(), false)
+	// Another connection may have the ID only when the state is gone, or it
+	// would lose its own.
+	defer e.deleteSocket(sock.ID(), true)
+	defer sock.deleteState()
+	if err := e.Handler.UnmountHandler(sock); err != nil {
+		slog.Error("socket unmount error", "err", err)
+	}
+}
+
+func (e *Engine) deleteSocket(id SocketID, release bool) {
 	op := engineDeleteSocket{
-		ID:   sock.ID(),
-		resp: make(chan struct{}),
+		ID:      id,
+		release: release,
+		resp:    make(chan struct{}),
 	}
 	defer close(op.resp)
 	e.deleteSocketC <- op
 	<-op.resp
-	if err := e.Handler.UnmountHandler(sock); err != nil {
-		slog.Error("socket unmount error", "err", err)
-	}
-	e.socketStateStore.Delete(sock.ID())
 }
 
 // CallEvent route an event to the correct handler.

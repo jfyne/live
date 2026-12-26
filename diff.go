@@ -28,6 +28,9 @@ const (
 	Replace
 	Append
 	Prepend
+	// Sync carries the whole page, for a client whose page the server does
+	// not know. The client works out what has changed.
+	Sync
 )
 
 // anchorGenerator generates an ID for a node in the tree.
@@ -85,6 +88,8 @@ func (p Patch) String() string {
 		action = "AP"
 	case Prepend:
 		action = "PR"
+	case Sync:
+		action = "SY"
 	}
 
 	return fmt.Sprintf("%s %s %s", p.Anchor, action, p.HTML)

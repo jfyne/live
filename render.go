@@ -45,6 +45,13 @@ func renderSocket(ctx context.Context, e *Engine, s *Socket) (*html.Node, error)
 		}
 	} else {
 		anchorTree(render, newAnchorGenerator())
+		if s.canSync {
+			var page bytes.Buffer
+			if err := html.Render(&page, render); err != nil {
+				return nil, fmt.Errorf("html render error: %w", err)
+			}
+			s.Send(EventPatch, []Patch{{Action: Sync, HTML: page.String()}})
+		}
 	}
 
 	return render, nil

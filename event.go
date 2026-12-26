@@ -58,6 +58,9 @@ func WithID(ID int) EventConfig {
 type connectData struct {
 	// ID of the socket serving the connection.
 	ID SocketID `json:"id"`
+	// Page is the HTML that the client is expected to be showing. It is empty
+	// when the server does not know.
+	Page string `json:"page,omitempty"`
 }
 
 type ErrorEvent struct {

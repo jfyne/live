@@ -107,6 +107,9 @@ export class Socket {
                     if (this.idFromPage && e.data?.id) {
                         this.id = e.data.id;
                     }
+                    if (e.data?.page) {
+                        Patch.setPage(e.data.page);
+                    }
                     EventDispatch.handleEvent(e);
                     break;
                 case "patch":

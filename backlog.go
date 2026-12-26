@@ -31,36 +31,38 @@ type backlog struct {
 }
 
 // send puts a message in the buffer, or in the backlog if it does not fit. It
-// reports false when the client is too slow and the message was dropped.
-func (b *backlog) send(buffer chan<- Event, msg Event) bool {
+// reports whether the message was queued and whether this call overflowed the
+// backlog and closed it.
+func (b *backlog) send(buffer chan<- Event, msg Event) (ok, overflowed bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.closed {
-		return false
+		return false, false
 	}
 	if len(b.events) == 0 {
 		select {
 		case buffer <- msg:
-			return true
+			return true, false
 		default:
 		}
 	}
 	if len(b.events) > 0 && b.size+eventSize(msg) > maxBacklogSize {
 		b.closed = true
 		b.events = nil
-		return false
+		b.size = 0
+		return false, true
 	}
 	if len(b.events) > 0 {
 		last := &b.events[len(b.events)-1]
 		before := eventSize(*last)
 		if mergePatches(last, msg) {
 			b.size += eventSize(*last) - before
-			return true
+			return true, false
 		}
 	}
 	b.events = append(b.events, msg)
 	b.size += eventSize(msg)
-	return true
+	return true, false
 }
 
 // refill moves messages to the buffer as far as they fit. It must be called
@@ -72,6 +74,7 @@ func (b *backlog) refill(buffer chan<- Event) {
 		select {
 		case buffer <- b.events[0]:
 			b.size -= eventSize(b.events[0])
+			b.events[0] = Event{}
 			b.events = b.events[1:]
 		default:
 			return

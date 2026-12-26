@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -88,6 +89,12 @@ func TestBacklogKeepsEverythingInOrder(t *testing.T) {
 
 func TestBacklogHasLimit(t *testing.T) {
 	s, closed := newBacklogSocket(t)
+	var calls atomic.Int32
+	origCloseSlow := s.closeSlow
+	s.closeSlow = func() {
+		calls.Add(1)
+		origCloseSlow()
+	}
 	for range maxMessageBufferSize {
 		_ = s.Send("fill", nil)
 	}
@@ -100,11 +107,19 @@ func TestBacklogHasLimit(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("connection was not closed")
 	}
+	if s.backlog.size != 0 {
+		t.Errorf("closed backlog has size %d, want 0", s.backlog.size)
+	}
 	before := len(s.msgs)
 	<-s.msgs
-	_ = s.Send("late", nil)
+	for range 3 {
+		_ = s.Send("late", nil)
+	}
 	if len(s.msgs) != before-1 {
 		t.Error("a message was sent after another was dropped")
+	}
+	if got := calls.Load(); got != 1 {
+		t.Errorf("closeSlow called %d times, want 1", got)
 	}
 }
 

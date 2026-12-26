@@ -208,7 +208,7 @@ func (s *Socket) Send(event string, data any, options ...EventConfig) error {
 			return fmt.Errorf("could not configure event: %w", err)
 		}
 	}
-	if !s.backlog.send(s.msgs, msg) {
+	if _, overflowed := s.backlog.send(s.msgs, msg); overflowed {
 		go s.closeSlow()
 	}
 	return nil

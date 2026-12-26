@@ -265,6 +265,9 @@ func (s *Socket) Assign(data any) {
 func (s *Socket) deleteState() {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
+	if s.stateDeleted {
+		return
+	}
 	s.stateDeleted = true
 	s.engine.socketStateStore.Delete(s.id)
 }
@@ -421,6 +424,9 @@ func (s *Socket) latestRender() *html.Node {
 func (s *Socket) saveRender(page []byte) {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
+	if s.stateDeleted {
+		return
+	}
 	state, _ := s.engine.socketStateStore.Get(s.id)
 	state.Render = page
 	s.engine.socketStateStore.Set(s.id, state, disconnectedTTL)
@@ -432,6 +438,9 @@ func (s *Socket) saveRender(page []byte) {
 func (s *Socket) restoreRender() []byte {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
+	if s.stateDeleted {
+		return nil
+	}
 	state, err := s.engine.socketStateStore.Get(s.id)
 	if err != nil || len(state.Render) == 0 {
 		return nil

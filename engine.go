@@ -100,7 +100,7 @@ type engineGetSocket struct {
 }
 
 type engineDeleteSocket struct {
-	ID SocketID
+	Socket *Socket
 	// release frees the ID. Until then it stays in use, although the socket
 	// can no longer be found.
 	release bool
@@ -114,12 +114,12 @@ type engineIterateSockets struct {
 func (e *Engine) operate(ctx context.Context) {
 	socketMap := map[SocketID]*Socket{}
 	// IDs of sockets that are being deleted.
-	deleting := map[SocketID]bool{}
+	deleting := map[SocketID]int{}
 	for {
 		select {
 		case op := <-e.addSocketC:
 			_, inUse := socketMap[op.Socket.ID()]
-			if op.unique && (inUse || deleting[op.Socket.ID()]) {
+			if op.unique && (inUse || deleting[op.Socket.ID()] > 0) {
 				op.resp <- false
 				continue
 			}
@@ -133,11 +133,18 @@ func (e *Engine) operate(ctx context.Context) {
 			}
 			op.resp <- s
 		case op := <-e.deleteSocketC:
+			id := op.Socket.ID()
 			if op.release {
-				delete(deleting, op.ID)
+				if deleting[id] <= 1 {
+					delete(deleting, id)
+				} else {
+					deleting[id]--
+				}
 			} else {
-				delete(socketMap, op.ID)
-				deleting[op.ID] = true
+				if socketMap[id] == op.Socket {
+					delete(socketMap, id)
+				}
+				deleting[id]++
 			}
 			op.resp <- struct{}{}
 		case op := <-e.iterateSocketsC:
@@ -282,19 +289,19 @@ func (e *Engine) GetSocket(ID SocketID) (*Socket, error) {
 
 // DeleteSocket remove a socket from the engine.
 func (e *Engine) DeleteSocket(sock *Socket) {
-	e.deleteSocket(sock.ID(), false)
+	e.deleteSocket(sock, false)
 	// Another connection may have the ID only when the state is gone, or it
 	// would lose its own.
-	defer e.deleteSocket(sock.ID(), true)
+	defer e.deleteSocket(sock, true)
 	defer sock.deleteState()
 	if err := e.Handler.UnmountHandler(sock); err != nil {
 		slog.Error("socket unmount error", "err", err)
 	}
 }
 
-func (e *Engine) deleteSocket(id SocketID, release bool) {
+func (e *Engine) deleteSocket(sock *Socket, release bool) {
 	op := engineDeleteSocket{
-		ID:      id,
+		Socket:  sock,
 		release: release,
 		resp:    make(chan struct{}),
 	}
@@ -361,8 +368,8 @@ func (e *Engine) CallParams(ctx context.Context, sock *Socket, msg Event) error 
 // hasSocket check a socket is there error if it isn't connected or
 // doesn't exist.
 func (e *Engine) hasSocket(s *Socket) error {
-	_, err := e.GetSocket(s.ID())
-	if err != nil {
+	got, err := e.GetSocket(s.ID())
+	if err != nil || got != s {
 		return ErrNoSocket
 	}
 	return nil

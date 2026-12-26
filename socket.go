@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -20,8 +22,13 @@ const (
 	// More than that wait in the backlog of the socket.
 	maxMessageBufferSize = 16
 
-	// cookieSocketID name for a cookie which holds the current socket ID.
+	// cookieSocketID name for a cookie which holds the current socket ID. It
+	// is also the name of the URL query parameter the client sends it in.
 	cookieSocketID = "_psid"
+
+	// attrSocketID is the attribute on the body of a page which tells the
+	// client the ID of the socket that rendered it.
+	attrSocketID = "live-socket-id"
 
 	// infiniteTTL
 	infiniteTTL = 10_000 * (24 * time.Hour)
@@ -90,9 +97,79 @@ func NewSocketFromRequest(ctx context.Context, e *Engine, r *http.Request) (*Soc
 	return NewSocket(ctx, e, sockID), nil
 }
 
+// takeSocketID moves the socket ID a page sent in its URL to the context of the
+// request, so that handlers only see the query parameters of the page.
+func takeSocketID(r *http.Request) *http.Request {
+	if r.URL.RawQuery == "" {
+		return r
+	}
+	parts := strings.Split(r.URL.RawQuery, "&")
+	kept := make([]string, 0, len(parts))
+	var id string
+	changed := false
+	for _, param := range parts {
+		rawKey, rawVal, _ := strings.Cut(param, "=")
+		key, err := url.QueryUnescape(rawKey)
+		if err == nil && key == cookieSocketID {
+			changed = true
+			if id == "" && rawVal != "" {
+				if val, err := url.QueryUnescape(rawVal); err == nil && val != "" {
+					id = val
+				}
+			}
+			continue
+		}
+		kept = append(kept, param)
+	}
+	if !changed {
+		return r
+	}
+	if id != "" {
+		r = r.WithContext(context.WithValue(r.Context(), socketIDKey, SocketID(id)))
+	}
+	u := *r.URL
+	u.RawQuery = strings.Join(kept, "&")
+	r.URL = &u
+	return r
+}
+
+// renderPage writes a page with the ID of its socket on the body. The ID is
+// not left in the tree, as later renders are compared to it.
+func renderPage(w io.Writer, page *html.Node, id SocketID) error {
+	body := findBody(page)
+	if body == nil {
+		return html.Render(w, page)
+	}
+	attr := body.Attr
+	defer func() { body.Attr = attr }()
+	body.Attr = append(slices.Clone(attr), html.Attribute{Key: attrSocketID, Val: string(id)})
+	return html.Render(w, page)
+}
+
+func findBody(node *html.Node) *html.Node {
+	if node.Type == html.ElementNode && node.Data == "body" {
+		return node
+	}
+	for c := node.FirstChild; c != nil; c = c.NextSibling {
+		if body := findBody(c); body != nil {
+			return body
+		}
+	}
+	return nil
+}
+
 func socketIDFromReq(r *http.Request) (SocketID, error) {
+	// The ID of the page itself comes first, as all the tabs of a browser
+	// share the cookie.
+	if id, ok := r.Context().Value(socketIDKey).(SocketID); ok {
+		return id, nil
+	}
+	if id := r.URL.Query().Get(cookieSocketID); id != "" {
+		return SocketID(id), nil
+	}
+
 	c, err := r.Cookie(cookieSocketID)
-	if err == nil {
+	if err == nil && c.Value != "" {
 		return SocketID(c.Value), nil
 	}
 
@@ -104,8 +181,7 @@ func socketIDFromReq(r *http.Request) (SocketID, error) {
 	return "", fmt.Errorf("socket id not found in cookie or form data")
 }
 
-// NewSocket creates a new default socket.
-func NewSocket(ctx context.Context, e *Engine, withID SocketID) *Socket {
+func newSocket(e *Engine, withID SocketID) *Socket {
 	s := &Socket{
 		id:            withID,
 		engine:        e,
@@ -118,6 +194,12 @@ func NewSocket(ctx context.Context, e *Engine, withID SocketID) *Socket {
 	if withID == "" {
 		s.id = SocketID(NewID())
 	}
+	return s
+}
+
+// NewSocket creates a new default socket.
+func NewSocket(ctx context.Context, e *Engine, withID SocketID) *Socket {
+	s := newSocket(e, withID)
 	go s.operate(ctx)
 	return s
 }

@@ -10,6 +10,8 @@ type contextKey string
 const (
 	requestKey contextKey = "context_request"
 	writerKey  contextKey = "context_writer"
+	// socketIDKey holds the socket ID a page sent in its URL.
+	socketIDKey contextKey = "context_socket_id"
 )
 
 // contextWithRequest embed the initiating request within the context.

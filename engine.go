@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"golang.org/x/net/html"
 	"golang.org/x/time/rate"
 )
 
@@ -88,7 +87,9 @@ type Engine struct {
 
 type engineAddSocket struct {
 	Socket *Socket
-	resp   chan struct{}
+	// unique refuses the socket if its ID is already in use.
+	unique bool
+	resp   chan bool
 }
 
 type engineGetSocket struct {
@@ -111,8 +112,12 @@ func (e *Engine) operate(ctx context.Context) {
 	for {
 		select {
 		case op := <-e.addSocketC:
+			if _, inUse := socketMap[op.Socket.ID()]; inUse && op.unique {
+				op.resp <- false
+				continue
+			}
 			socketMap[op.Socket.ID()] = op.Socket
-			op.resp <- struct{}{}
+			op.resp <- true
 		case op := <-e.getSocketC:
 			s, ok := socketMap[op.ID]
 			if !ok {
@@ -197,13 +202,41 @@ func (e *Engine) handleEmittedEvent(ctx context.Context, s *Socket, msg Event) {
 
 // AddSocket add a socket to the engine.
 func (e *Engine) AddSocket(sock *Socket) {
+	e.addSocket(sock, false)
+}
+
+// addSocket adds a socket to the engine and reports if it did. When unique is
+// set a socket whose ID is already in use is not added.
+func (e *Engine) addSocket(sock *Socket, unique bool) bool {
 	op := engineAddSocket{
 		Socket: sock,
-		resp:   make(chan struct{}),
+		unique: unique,
+		resp:   make(chan bool),
 	}
 	defer close(op.resp)
 	e.addSocketC <- op
-	<-op.resp
+	return <-op.resp
+}
+
+// connectSocket registers a new socket for a websocket connection. Every
+// connection gets its own socket. It keeps the ID its page was rendered with,
+// unless there is none or another connection is using it, for example a
+// duplicated tab, or the previous connection of a page that has reconnected
+// before the server noticed it was gone.
+func (e *Engine) connectSocket(ctx context.Context, r *http.Request, c *websocket.Conn) *Socket {
+	if id, err := socketIDFromReq(r); err == nil {
+		sock := newSocket(e, id)
+		sock.assignWS(c)
+		if e.addSocket(sock, true) {
+			go sock.operate(ctx)
+			return sock
+		}
+	}
+	sock := newSocket(e, SocketID(NewID()))
+	sock.assignWS(c)
+	e.AddSocket(sock)
+	go sock.operate(ctx)
+	return sock
 }
 
 // GetSocket get a socket from a session.
@@ -312,6 +345,8 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+
+	r = takeSocketID(r)
 
 	// Check if we are going to upgrade to a websocket.
 	upgrade := slices.Contains(r.Header["Upgrade"], "websocket")
@@ -466,7 +501,10 @@ func (e *Engine) get(ctx context.Context, w http.ResponseWriter, r *http.Request
 	sock.updateRender(render)
 
 	var rendered bytes.Buffer
-	html.Render(&rendered, render)
+	if err := renderPage(&rendered, render, sock.ID()); err != nil {
+		e.Handler.ErrorHandler(ctx, err)
+		return
+	}
 
 	w.WriteHeader(200)
 	io.Copy(w, &rendered)
@@ -491,7 +529,6 @@ func (e *Engine) serveWS(ctx context.Context, w http.ResponseWriter, r *http.Req
 	}
 	defer c.Close(websocket.StatusInternalError, "")
 	c.SetReadLimit(e.MaxMessageSize)
-	writeTimeout(ctx, time.Second*5, c, Event{T: EventConnect})
 	{
 		err := e._serveWS(ctx, r, c)
 		if errors.Is(err, context.Canceled) {
@@ -513,14 +550,18 @@ func (e *Engine) serveWS(ctx context.Context, w http.ResponseWriter, r *http.Req
 
 // _serveWS implement the logic for a web socket connection.
 func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Conn) error {
-	// Get the sessions socket and register it with the server.
-	sock, err := NewSocketFromRequest(ctx, e, r)
-	if err != nil {
-		return fmt.Errorf("failed precondition: %w", err)
-	}
-	sock.assignWS(c)
-	e.AddSocket(sock)
+	// Register a socket for this connection with the server.
+	sock := e.connectSocket(ctx, r, c)
 	defer e.DeleteSocket(sock)
+
+	// Tell the client which socket it has.
+	connected, err := json.Marshal(connectData{ID: sock.ID()})
+	if err != nil {
+		return fmt.Errorf("could not encode connect event: %w", err)
+	}
+	if err := writeTimeout(ctx, time.Second*5, c, Event{T: EventConnect, Data: connected}); err != nil {
+		return fmt.Errorf("writing to socket error: %w", err)
+	}
 
 	wsCtx, wsCancel := context.WithCancel(ctx)
 	defer wsCancel()

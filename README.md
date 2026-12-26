@@ -29,7 +29,6 @@ Discord server is [here](https://discord.gg/TuMNaXJMUG).
 - [Chart](https://github.com/jfyne/live/tree/master/examples/chart)
 - [Chat](https://github.com/jfyne/live/tree/master/examples/chat)
 - [Clock](https://github.com/jfyne/live/tree/master/examples/clock)
-- [Clocks](https://github.com/jfyne/live/tree/master/examples/clocks)
 - [Cluster](https://github.com/jfyne/live/tree/master/examples/cluster)
 - [Error](https://github.com/jfyne/live/tree/master/examples/error)
 - [Pagination](https://github.com/jfyne/live/tree/master/examples/pagination)
@@ -40,6 +39,9 @@ Discord server is [here](https://discord.gg/TuMNaXJMUG).
 #### Live components
 
 - [World Clocks](https://github.com/jfyne/live/tree/master/examples/clocks)
+- [Components](https://github.com/jfyne/live/tree/master/examples/components)
+
+See the [examples README](https://github.com/jfyne/live/tree/master/examples) for run commands and an overview of every example (for example, `cd examples && go run ./buttons`).
 
 ### Install
 
@@ -232,7 +234,7 @@ Clicking on this tag will result in the browser URL being updated, and then an e
 trigger the handler's `HandleParams` callback. With the query string being available in the params map of the handler.
 
 ```go
-h.HandleParams(func(s *live.Socket, p live.Params) (any, error) {
+h.HandleParams(func(ctx context.Context, s *live.Socket, p live.Params) (any, error) {
     ...
     page := p.Int("page")
     ...
@@ -242,6 +244,8 @@ h.HandleParams(func(s *live.Socket, p live.Params) (any, error) {
 ### Server side
 
 Using the Socket's `PatchURL` func the serverside can make the client update the browsers URL, which will then trigger the `HandleParams` func.
+
+See the [pagination example](https://github.com/jfyne/live/tree/master/examples/pagination) for both client-side `live-patch` and server-side `PatchURL` usage.
 
 ### Redirect
 
@@ -307,7 +311,7 @@ it is preferred to handle input changes at the form level, where all form fields
 handler's event handler given any single input change. For example, to handle real-time form validation
 and saving, your template would use both `live-change` and `live-submit` bindings.
 
-See the [form example](https://github.com/jfyne/live/tree/master/examples/todo) for usage.
+See the [todo example](https://github.com/jfyne/live/tree/master/examples/todo) and [prefill example](https://github.com/jfyne/live/tree/master/examples/prefill) for usage.
 
 ### Rate Limiting
 
@@ -326,7 +330,7 @@ used for input elements.
 throttle will immediately emit the event, then rate limit it at once per provided timeout. Throttling is
 typically used to rate limit clicks, mouse and keyboard actions.
 
-### Dom Patching
+### DOM Patching
 
 - [x] live-update
 
@@ -341,10 +345,9 @@ interop with existing libraries that do their own DOM operations. The following
 - `append` - append the new DOM contents instead of replacing
 - `prepend` - prepend the new DOM contents instead of replacing
 
-When using `live-update` If using "append" or "prepend", a DOM ID must be set
-for each child.
+When using `append` or `prepend`, a unique DOM `id` must be set on each child element.
 
-See the [chat example](https://github.com/jfyne/live/tree/master/examples/chat) for usage.
+See the [chat example](https://github.com/jfyne/live/tree/master/examples/chat) (`live-update="append"`) and [chart example](https://github.com/jfyne/live/tree/master/examples/chart) (`live-update="ignore"`) for usage.
 
 ### JS Interop
 
@@ -442,13 +445,13 @@ See the [chat example](https://github.com/jfyne/live/tree/master/examples/chat) 
 
 There are two ways to integrate javascript into your applications. The first is the simplest, using the built
 in javascript handler. This includes client side code to initialise the live handler and automatically looks for
-hooks at `window.Hooks`. All of the examples use this method.
+hooks at `window.Hooks`. All of the examples except [alpine](https://github.com/jfyne/live/tree/master/examples/alpine) use this method.
 
 To add a custom hook register it before including the `live.js` file.
 ```javascript
 window.Hooks = window.Hooks || {};
 window.Hooks['my-hook'] = {
-	mount: function() {
+	mounted: function() {
 		// ...
 	}
 };
@@ -459,7 +462,7 @@ Use the `live-hook` attribute to wire the hook with live.
 <div live-hook="my-hook"></div>
 ```
 
-See the [chat example](https://github.com/jfyne/live/tree/master/examples/chat) for usage.
+See the [chat example](https://github.com/jfyne/live/tree/master/examples/chat), [chart example](https://github.com/jfyne/live/tree/master/examples/chart), and [error example](https://github.com/jfyne/live/tree/master/examples/error) for usage.
 
 The second method is suited for more complex apps, there is a companion package published on npm. The version
 should be kept in sync with the current go version.
@@ -474,13 +477,14 @@ This can then be used to initialise the live handler on a page
 import { Live } from '@jfyne/live';
 
 const hooks = {};
+const dom = {}; // Optional DOM interop callbacks, e.g. onBeforeElUpdated.
 
-const live = new Live(hooks);
+const live = new Live(hooks, dom);
 live.init();
 ```
 
 This allows more control over how hooks are passed to live, and when it should be initialised. It is expected
-that you would then build your compiled javsacript and serve it. See the
+that you would then build your compiled javascript and serve it. See the
 [alpine example](https://github.com/jfyne/live/tree/master/examples/alpine).
 
 ## Errors and exceptions
@@ -519,19 +523,26 @@ All `live-` event bindings apply their own css classes when pushed. For example 
 <button live-click="clicked" live-window-keydown="key">...</button>
 ```
 
-On click, would receive the `live-click-loading` class, and on keydown would
-receive the `live-keydown-loading` class. The css loading classes are maintained
+On click, it receives the `live-click-loading` class, and on window keydown it
+receives the `live-window-keydown-loading` class. The css loading classes are maintained
 until an acknowledgement is received on the client for the pushed event.
 
-The following events receive css loading classes:
+The following events receive css loading classes (`<attribute>-loading`):
 
 - `live-click` - `live-click-loading`
+- `live-contextmenu` - `live-contextmenu-loading`
+- `live-mousedown` - `live-mousedown-loading`
+- `live-mouseup` - `live-mouseup-loading`
 - `live-change` - `live-change-loading`
 - `live-submit` - `live-submit-loading`
 - `live-focus` - `live-focus-loading`
 - `live-blur` - `live-blur-loading`
-- `live-window-keydown` - `live-keydown-loading`
-- `live-window-keyup` - `live-keyup-loading`
+- `live-window-focus` - `live-window-focus-loading`
+- `live-window-blur` - `live-window-blur-loading`
+- `live-keydown` - `live-keydown-loading`
+- `live-keyup` - `live-keyup-loading`
+- `live-window-keydown` - `live-window-keydown-loading`
+- `live-window-keyup` - `live-window-keyup-loading`
 
 ## Broadcasting to different nodes
 

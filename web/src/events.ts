@@ -351,7 +351,7 @@ class Submit extends LiveHandler {
             const hasFiles = Forms.hasFiles(element as HTMLFormElement);
             if (hasFiles === true) {
                 const request = new XMLHttpRequest();
-                request.open("POST", "");
+                request.open("POST", Socket.url(location.protocol));
                 request.addEventListener('load', () => {
                     this.sendEvent(element, params);
                 });

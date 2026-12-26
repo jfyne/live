@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,8 +21,13 @@ const (
 	// maxMessageBufferSize the maximum number of messages per socket in a buffer.
 	maxMessageBufferSize = 16
 
-	// cookieSocketID name for a cookie which holds the current socket ID.
+	// cookieSocketID name for a cookie which holds the current socket ID. It
+	// is also the name of the URL query parameter the client sends it in.
 	cookieSocketID = "_psid"
+
+	// attrSocketID is the attribute on the body of a page which tells the
+	// client the ID of the socket that rendered it.
+	attrSocketID = "live-socket-id"
 
 	// infiniteTTL
 	infiniteTTL = 10_000 * (24 * time.Hour)
@@ -86,9 +93,60 @@ func NewSocketFromRequest(ctx context.Context, e *Engine, r *http.Request) (*Soc
 	return NewSocket(ctx, e, sockID), nil
 }
 
+// takeSocketID moves the socket ID a page sent in its URL to the context of the
+// request, so that handlers only see the query parameters of the page.
+func takeSocketID(r *http.Request) *http.Request {
+	id := r.URL.Query().Get(cookieSocketID)
+	if id == "" {
+		return r
+	}
+	query := slices.DeleteFunc(strings.Split(r.URL.RawQuery, "&"), func(param string) bool {
+		return strings.HasPrefix(param, cookieSocketID+"=")
+	})
+	r = r.WithContext(context.WithValue(r.Context(), socketIDKey, SocketID(id)))
+	u := *r.URL
+	u.RawQuery = strings.Join(query, "&")
+	r.URL = &u
+	return r
+}
+
+// renderPage writes a page with the ID of its socket on the body. The ID is
+// not left in the tree, as later renders are compared to it.
+func renderPage(w io.Writer, page *html.Node, id SocketID) error {
+	body := findBody(page)
+	if body == nil {
+		return html.Render(w, page)
+	}
+	attr := body.Attr
+	defer func() { body.Attr = attr }()
+	body.Attr = append(slices.Clone(attr), html.Attribute{Key: attrSocketID, Val: string(id)})
+	return html.Render(w, page)
+}
+
+func findBody(node *html.Node) *html.Node {
+	if node.Type == html.ElementNode && node.Data == "body" {
+		return node
+	}
+	for c := node.FirstChild; c != nil; c = c.NextSibling {
+		if body := findBody(c); body != nil {
+			return body
+		}
+	}
+	return nil
+}
+
 func socketIDFromReq(r *http.Request) (SocketID, error) {
+	// The ID of the page itself comes first, as all the tabs of a browser
+	// share the cookie.
+	if id, ok := r.Context().Value(socketIDKey).(SocketID); ok {
+		return id, nil
+	}
+	if id := r.URL.Query().Get(cookieSocketID); id != "" {
+		return SocketID(id), nil
+	}
+
 	c, err := r.Cookie(cookieSocketID)
-	if err == nil {
+	if err == nil && c.Value != "" {
 		return SocketID(c.Value), nil
 	}
 

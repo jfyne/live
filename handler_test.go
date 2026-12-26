@@ -32,8 +32,9 @@ func TestHandler(t *testing.T) {
 		t.Errorf("handler returned wrong status code: got %v want %v", rr.Code, http.StatusOK)
 		return
 	}
-	if rr.Body.String() != output {
-		t.Errorf("handler returned unexpected body: got %v want %v", rr.Body.String(), output)
+	want := strings.Replace(output, `live-rendered=""`, `live-rendered="" live-socket-id="`+rr.Result().Cookies()[0].Value+`"`, 1)
+	if rr.Body.String() != want {
+		t.Errorf("handler returned unexpected body: got %v want %v", rr.Body.String(), want)
 	}
 }
 

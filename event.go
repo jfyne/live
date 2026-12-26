@@ -54,6 +54,12 @@ func WithID(ID int) EventConfig {
 	}
 }
 
+// connectData is sent to the client with EventConnect.
+type connectData struct {
+	// ID of the socket serving the connection.
+	ID SocketID `json:"id"`
+}
+
 type ErrorEvent struct {
 	Source Event  `json:"source"`
 	Err    string `json:"err"`

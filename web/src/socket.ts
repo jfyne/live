@@ -4,6 +4,7 @@ import { Events } from "./events";
 import { UpdateURLParams } from "./params";
 
 const privateSocketID = "_psid"
+const socketIDAttribute = "live-socket-id";
 
 /**
  * Represents the websocket connection to
@@ -11,6 +12,8 @@ const privateSocketID = "_psid"
  */
 export class Socket {
     private static id: string | undefined;
+    // The server put the ID in the page, so it takes it from the URL.
+    private static idFromPage: boolean = false;
     private static conn: WebSocket;
     private static ready: boolean = false;
     private static disconnectNotified: boolean = false;
@@ -25,6 +28,12 @@ export class Socket {
         if (this.id) {
             return this.id;
         }
+        const pageID = document.body.getAttribute(socketIDAttribute);
+        if (pageID) {
+            this.idFromPage = true;
+            return pageID;
+        }
+        // Older servers only set a cookie, which all tabs share.
         const value = `; ${document.cookie}`;
         const parts = value.split(`; ${privateSocketID}=`);
         if (parts && parts.length === 2) {
@@ -43,16 +52,27 @@ export class Socket {
         document.cookie = `${privateSocketID}=${this.id}; expires=${date.toUTCString()}; path=/`;
     }
 
+    /**
+     * The URL of the current page, with the ID of its socket.
+     */
+    static url(protocol: string): string {
+        let search = location.search;
+        if (this.idFromPage && this.id) {
+            search += `${search === "" ? "?" : "&"}${privateSocketID}=${encodeURIComponent(this.id)}`;
+        }
+        return `${protocol}//${location.host}${location.pathname}${search}`;
+    }
+
     static dial() {
         this.trackedEvents = {};
         this.id = this.getID();
-        this.setCookie();
+        if (!this.idFromPage) {
+            this.setCookie();
+        }
 
         console.debug("Socket.dial called", this.id);
         this.conn = new WebSocket(
-            `${location.protocol === "https:" ? "wss" : "ws"}://${
-                location.host
-            }${location.pathname}${location.search}${location.hash}`
+            this.url(location.protocol === "https:" ? "wss:" : "ws:")
         );
         this.conn.addEventListener("close", (ev) => {
             this.ready = false;
@@ -82,6 +102,13 @@ export class Socket {
             }
             const e = LiveEvent.fromMessage(ev.data);
             switch (e.typ) {
+                case "connect":
+                    // The server gives us another ID if ours is in use.
+                    if (this.idFromPage && e.data?.id) {
+                        this.id = e.data.id;
+                    }
+                    EventDispatch.handleEvent(e);
+                    break;
                 case "patch":
                     Patch.handle(e);
                     Events.rewire();

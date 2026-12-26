@@ -242,6 +242,10 @@ func (d *differ) compareNodes(oldNode, newNode *html.Node, parentAnchor string) 
 	newChildren := generateNodeList(newNode.FirstChild)
 	oldChildren := generateNodeList(oldNode.FirstChild)
 
+	if d.updateNode == nil && replaceable(newNode) && textMoved(oldChildren, newChildren) {
+		return append(patches, d.generatePatch(newNode, parentAnchor, Replace))
+	}
+
 	for i := 0; i < len(newChildren) || i < len(oldChildren); i++ {
 		if i >= len(newChildren) {
 			patches = append(patches, d.compareNodes(oldChildren[i], nil, findAnchor(oldNode))...)
@@ -254,6 +258,33 @@ func (d *differ) compareNodes(oldNode, newNode *html.Node, parentAnchor string) 
 
 	d.updateNode, d.updateModifier = savedNode, savedModifier
 	return patches
+}
+
+// textMoved reports if a text node was added, removed, or swapped with another
+// type of node. Text has no anchor in the browser, so a patch can't target it.
+func textMoved(oldChildren, newChildren []*html.Node) bool {
+	isText := func(nodes []*html.Node, i int) bool {
+		return i < len(nodes) && nodes[i].Type == html.TextNode && nodeRelevant(nodes[i])
+	}
+	for i := range max(len(oldChildren), len(newChildren)) {
+		if isText(oldChildren, i) != isText(newChildren, i) {
+			return true
+		}
+	}
+	return false
+}
+
+// replaceable reports if the client can replace a node. It can't do that with
+// the document or its html, head and body.
+func replaceable(node *html.Node) bool {
+	if node.Type != html.ElementNode {
+		return false
+	}
+	switch node.Data {
+	case "html", "head", "body":
+		return false
+	}
+	return true
 }
 
 func (d *differ) generatePatch(node *html.Node, target string, action PatchAction) patch {
@@ -370,8 +401,9 @@ func nodeEqual(oldNode *html.Node, newNode *html.Node) bool {
 		}
 		return false
 	}
-	// Data check
-	return strings.TrimSpace(oldNode.Data) == strings.TrimSpace(newNode.Data)
+	// Data check. White space counts, as it shows in a <pre>, in a <textarea>,
+	// with the CSS white-space property and next to inline elements.
+	return oldNode.Data == newNode.Data
 }
 
 // generateNodeList create a list of sibling nodes.

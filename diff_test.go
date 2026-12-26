@@ -205,6 +205,38 @@ func TestInsignificantWhitespace(t *testing.T) {
 	}
 }
 
+func TestTextWhitespaceChange(t *testing.T) {
+	for _, d := range []diffTest{
+		{
+			root:     "<pre>  indented</pre>",
+			proposed: "<pre>    indented</pre>",
+			patches: []Patch{
+				{Anchor: "_l_0_1_0", Action: Replace, HTML: `<pre _l_0_1_0="">    indented</pre>`},
+			},
+		},
+		{
+			root:     "<textarea>line</textarea>",
+			proposed: "<textarea>line\n</textarea>",
+			patches: []Patch{
+				{Anchor: "_l_0_1_0", Action: Replace, HTML: "<textarea _l_0_1_0=\"\">line\n</textarea>"},
+			},
+		},
+		{
+			root:     "<p>one<b>two</b></p>",
+			proposed: "<p>one <b>two</b></p>",
+			patches: []Patch{
+				{Anchor: "_l_0_1_0", Action: Replace, HTML: `<p _l_0_1_0="">one <b _l_0_1_0_1="">two</b></p>`},
+			},
+		},
+		{
+			root:     "<div> same </div>",
+			proposed: "<div> same </div>",
+		},
+	} {
+		runDiffTest(d, t)
+	}
+}
+
 func TestLiveUpdate(t *testing.T) {
 	tests := []diffTest{
 		{
@@ -382,6 +414,72 @@ func TestIssue6(t *testing.T) {
 	}
 	for _, d := range tests {
 		runDiffTest(d, t)
+	}
+}
+
+// Text has no anchor in the browser, so its parent has to be replaced.
+func TestTextAddedAndRemoved(t *testing.T) {
+	for _, d := range []diffTest{
+		{
+			root:     `<p>a</p>`,
+			proposed: `<p></p>`,
+			patches: []Patch{
+				{Anchor: "_l_0_1_0", Action: Replace, HTML: `<p _l_0_1_0=""></p>`},
+			},
+		},
+		{
+			root:     `<p></p>`,
+			proposed: `<p>a</p>`,
+			patches: []Patch{
+				{Anchor: "_l_0_1_0", Action: Replace, HTML: `<p _l_0_1_0="">a</p>`},
+			},
+		},
+		{
+			root:     `<p>a</p>`,
+			proposed: `<p><b>a</b></p>`,
+			patches: []Patch{
+				{Anchor: "_l_0_1_0", Action: Replace, HTML: `<p _l_0_1_0=""><b _l_0_1_0_0="">a</b></p>`},
+			},
+		},
+		{
+			root:     `<p><b>a</b></p>`,
+			proposed: `<p>a</p>`,
+			patches: []Patch{
+				{Anchor: "_l_0_1_0", Action: Replace, HTML: `<p _l_0_1_0="">a</p>`},
+			},
+		},
+		{
+			root:     `<p><b>a</b>c</p>`,
+			proposed: `<p><b>b</b></p>`,
+			patches: []Patch{
+				{Anchor: "_l_0_1_0", Action: Replace, HTML: `<p _l_0_1_0=""><b _l_0_1_0_0="">b</b></p>`},
+			},
+		},
+		{
+			root:     `<div live-update="ignore">a</div>`,
+			proposed: `<div live-update="ignore"></div>`,
+			patches:  []Patch{{Anchor: "_l_0_1_0", Action: Noop}},
+		},
+	} {
+		runDiffTest(d, t)
+	}
+}
+
+func TestDiffDirectIgnoresIrrelevantWhitespaceText(t *testing.T) {
+	rootNode, err := html.Parse(strings.NewReader(`<p><b>a</b></p>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	proposedNode, err := html.Parse(strings.NewReader(`<p><b>a</b> </p>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	patches, err := Diff(rootNode, proposedNode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(patches) != 0 {
+		t.Errorf("got patches %v, want none", patches)
 	}
 }
 

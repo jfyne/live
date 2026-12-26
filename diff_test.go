@@ -465,6 +465,24 @@ func TestTextAddedAndRemoved(t *testing.T) {
 	}
 }
 
+func TestDiffDirectIgnoresIrrelevantWhitespaceText(t *testing.T) {
+	rootNode, err := html.Parse(strings.NewReader(`<p><b>a</b></p>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	proposedNode, err := html.Parse(strings.NewReader(`<p><b>a</b> </p>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	patches, err := Diff(rootNode, proposedNode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(patches) != 0 {
+		t.Errorf("got patches %v, want none", patches)
+	}
+}
+
 func TestListReplace(t *testing.T) {
 	runDiffTest(diffTest{
 		root: `

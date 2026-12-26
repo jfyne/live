@@ -264,7 +264,7 @@ func (d *differ) compareNodes(oldNode, newNode *html.Node, parentAnchor string) 
 // type of node. Text has no anchor in the browser, so a patch can't target it.
 func textMoved(oldChildren, newChildren []*html.Node) bool {
 	isText := func(nodes []*html.Node, i int) bool {
-		return i < len(nodes) && nodes[i].Type == html.TextNode
+		return i < len(nodes) && nodes[i].Type == html.TextNode && nodeRelevant(nodes[i])
 	}
 	for i := range max(len(oldChildren), len(newChildren)) {
 		if isText(oldChildren, i) != isText(newChildren, i) {

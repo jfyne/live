@@ -614,6 +614,7 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 	for {
 		select {
 		case msg := <-sock.msgs:
+			sock.backlog.refill(sock.msgs)
 			if err := writeTimeout(ctx, time.Second*5, c, msg); err != nil {
 				return fmt.Errorf("writing to socket error: %w", err)
 			}

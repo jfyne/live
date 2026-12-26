@@ -370,8 +370,9 @@ func nodeEqual(oldNode *html.Node, newNode *html.Node) bool {
 		}
 		return false
 	}
-	// Data check
-	return strings.TrimSpace(oldNode.Data) == strings.TrimSpace(newNode.Data)
+	// Data check. White space counts, as it shows in a <pre>, in a <textarea>,
+	// with the CSS white-space property and next to inline elements.
+	return oldNode.Data == newNode.Data
 }
 
 // generateNodeList create a list of sibling nodes.

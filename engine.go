@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"golang.org/x/net/html"
 	"golang.org/x/time/rate"
 )
 
@@ -223,20 +224,31 @@ func (e *Engine) addSocket(sock *Socket, unique bool) bool {
 // unless there is none or another connection is using it, for example a
 // duplicated tab, or the previous connection of a page that has reconnected
 // before the server noticed it was gone.
-func (e *Engine) connectSocket(ctx context.Context, r *http.Request, c *websocket.Conn) *Socket {
+//
+// It also returns the HTML of the page the client is showing, if that is known.
+func (e *Engine) connectSocket(ctx context.Context, r *http.Request, c *websocket.Conn) (*Socket, []byte) {
+	// Clients that send their ID in the URL are also the ones that can sync.
+	_, canSync := ctx.Value(socketIDKey).(SocketID)
+
 	if id, err := socketIDFromReq(r); err == nil {
 		sock := newSocket(e, id)
 		sock.assignWS(c)
+		sock.canSync = canSync
+		sock.renderMu.Lock()
 		if e.addSocket(sock, true) {
+			page := sock.restoreRender()
+			sock.renderMu.Unlock()
 			go sock.operate(ctx)
-			return sock
+			return sock, page
 		}
+		sock.renderMu.Unlock()
 	}
 	sock := newSocket(e, SocketID(NewID()))
 	sock.assignWS(c)
+	sock.canSync = canSync
 	e.AddSocket(sock)
 	go sock.operate(ctx)
-	return sock
+	return sock, nil
 }
 
 // GetSocket get a socket from a session.
@@ -500,6 +512,13 @@ func (e *Engine) get(ctx context.Context, w http.ResponseWriter, r *http.Request
 	}
 	sock.updateRender(render)
 
+	var page bytes.Buffer
+	if err := html.Render(&page, render); err != nil {
+		e.Handler.ErrorHandler(ctx, err)
+		return
+	}
+	sock.saveRender(page.Bytes())
+
 	var rendered bytes.Buffer
 	if err := renderPage(&rendered, render, sock.ID()); err != nil {
 		e.Handler.ErrorHandler(ctx, err)
@@ -551,11 +570,16 @@ func (e *Engine) serveWS(ctx context.Context, w http.ResponseWriter, r *http.Req
 // _serveWS implement the logic for a web socket connection.
 func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Conn) error {
 	// Register a socket for this connection with the server.
-	sock := e.connectSocket(ctx, r, c)
+	sock, page := e.connectSocket(ctx, r, c)
 	defer e.DeleteSocket(sock)
 
-	// Tell the client which socket it has.
-	connected, err := json.Marshal(connectData{ID: sock.ID()})
+	// Tell the client which socket it has, and which page its updates start
+	// from. An older client has no use for the page.
+	data := connectData{ID: sock.ID()}
+	if sock.canSync {
+		data.Page = string(page)
+	}
+	connected, err := json.Marshal(data)
 	if err != nil {
 		return fmt.Errorf("could not encode connect event: %w", err)
 	}
@@ -653,11 +677,11 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 
 	// Run mount again now that eh socket is connected, passing true indicating
 	// a connection has been made.
-	data, err := e.Handler.MountHandler(ctx, sock)
+	assigns, err := e.Handler.MountHandler(ctx, sock)
 	if err != nil {
 		return fmt.Errorf("socket mount error: %w", err)
 	}
-	sock.Assign(data)
+	sock.Assign(assigns)
 
 	// Run params again now that the socket is connected.
 	for _, ph := range e.Handler.paramsHandlers {
@@ -669,8 +693,8 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 	}
 
 	// Run render now that we are connected for the first time and we have just
-	// mounted again. This will generate and send any patches if there have
-	// been changes.
+	// mounted again. This will send any changes since the page was served, or
+	// the whole page if this is a reconnect.
 	if err := sock.Render(ctx); err != nil {
 		return fmt.Errorf("socket render error: %w", err)
 	}

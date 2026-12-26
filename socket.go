@@ -1,6 +1,7 @@
 package live
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -30,6 +31,10 @@ const (
 	// client the ID of the socket that rendered it.
 	attrSocketID = "live-socket-id"
 
+	// disconnectedTTL is how long the state of a page is kept while it has
+	// no websocket.
+	disconnectedTTL = 10 * time.Second
+
 	// infiniteTTL
 	infiniteTTL = 10_000 * (24 * time.Hour)
 )
@@ -44,8 +49,10 @@ type Socket struct {
 	connected     bool
 	currentRender *html.Node
 	renderMu      sync.Mutex
-	msgs          chan Event
-	closeSlow     func()
+	// canSync is set when the client understands the Sync patch action.
+	canSync   bool
+	msgs      chan Event
+	closeSlow func()
 
 	uploadMu      sync.Mutex
 	uploadConfigs []*UploadConfig
@@ -232,7 +239,7 @@ func (s *Socket) Assigns() any {
 func (s *Socket) Assign(data any) {
 	state, _ := s.engine.socketStateStore.Get(s.id)
 	state.Data = data
-	ttl := 10 * time.Second
+	ttl := disconnectedTTL
 	if s.connected {
 		ttl = infiniteTTL
 	}
@@ -384,6 +391,34 @@ func (s *Socket) ClearUpload(config string, upload *Upload) {
 // latestRender returns the last render result of this socket.
 func (s *Socket) latestRender() *html.Node {
 	return s.currentRender
+}
+
+// saveRender keeps the page that was served over HTTP, so that the websocket
+// that follows can be sent what has changed since.
+func (s *Socket) saveRender(page []byte) {
+	state, _ := s.engine.socketStateStore.Get(s.id)
+	state.Render = page
+	s.engine.socketStateStore.Set(s.id, state, disconnectedTTL)
+}
+
+// restoreRender makes the page saved for this socket its last render and
+// returns it. That works once: from then on the client has been sent updates,
+// and after a disconnect there is no telling which of them arrived.
+func (s *Socket) restoreRender() []byte {
+	state, err := s.engine.socketStateStore.Get(s.id)
+	if err != nil || len(state.Render) == 0 {
+		return nil
+	}
+	page := state.Render
+	state.Render = nil
+	s.engine.socketStateStore.Set(s.id, state, infiniteTTL)
+
+	render, err := html.Parse(bytes.NewReader(page))
+	if err != nil {
+		return nil
+	}
+	s.updateRender(render)
+	return page
 }
 
 // updateRender replaces the last render result of this socket.

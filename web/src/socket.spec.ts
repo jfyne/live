@@ -57,6 +57,13 @@ test("keeps the query of the page", () => {
     expect(FakeWebSocket.urls).toEqual(["ws://localhost/page?a=1&_psid=page"]);
 });
 
+test("replaces an existing _psid query parameter", () => {
+    document.body.setAttribute("live-socket-id", "page");
+    window.history.replaceState({}, "", "/page?a=1&_psid=old");
+    load().dial();
+    expect(FakeWebSocket.urls).toEqual(["ws://localhost/page?a=1&_psid=page"]);
+});
+
 test("takes the ID the server gives it", () => {
     document.body.setAttribute("live-socket-id", "page");
     const Socket = load();

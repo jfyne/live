@@ -170,20 +170,35 @@ func TestHandlersDoNotSeeSocketID(t *testing.T) {
 		params Params
 		query  string
 	}
-	got := make(chan seen, 1)
-	h := staticHandler()
-	h.HandleParams(func(ctx context.Context, s *Socket, p Params) (any, error) {
-		got <- seen{p, Request(ctx).URL.RawQuery}
-		return nil, nil
-	})
-	_, url := newIDTestServer(t, h)
-	connectPage(t, url, "?b=2&"+cookieSocketID+"=one&a=1", "")
-	s := <-got
-	if want := "b=2&a=1"; s.query != want {
-		t.Errorf("query is %q, want %q", s.query, want)
-	}
-	if want := (Params{"a": "1", "b": "2"}); fmt.Sprint(s.params) != fmt.Sprint(want) {
-		t.Errorf("params are %v, want %v", s.params, want)
+	for _, tt := range []struct {
+		name  string
+		query string
+		want  string
+	}{
+		{"plain", "?b=2&" + cookieSocketID + "=one&a=1", "one"},
+		{"empty", "?b=2&" + cookieSocketID + "=&a=1", ""},
+		{"percent-encoded", "?b=2&%5Fpsid=one&a=1", "one"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got := make(chan seen, 1)
+			h := staticHandler()
+			h.HandleParams(func(ctx context.Context, s *Socket, p Params) (any, error) {
+				got <- seen{p, Request(ctx).URL.RawQuery}
+				return nil, nil
+			})
+			_, url := newIDTestServer(t, h)
+			_, data := connectPage(t, url, tt.query, "")
+			s := <-got
+			if want := "b=2&a=1"; s.query != want {
+				t.Errorf("query is %q, want %q", s.query, want)
+			}
+			if want := (Params{"a": "1", "b": "2"}); fmt.Sprint(s.params) != fmt.Sprint(want) {
+				t.Errorf("params are %v, want %v", s.params, want)
+			}
+			if tt.want != "" && string(data.ID) != tt.want {
+				t.Errorf("socket ID is %q, want %q", data.ID, tt.want)
+			}
+		})
 	}
 }
 

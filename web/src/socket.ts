@@ -56,10 +56,12 @@ export class Socket {
      * The URL of the current page, with the ID of its socket.
      */
     static url(protocol: string): string {
-        let search = location.search;
+        const params = new URLSearchParams(location.search);
         if (this.idFromPage && this.id) {
-            search += `${search === "" ? "?" : "&"}${privateSocketID}=${encodeURIComponent(this.id)}`;
+            params.set(privateSocketID, this.id);
         }
+        const query = params.toString();
+        const search = query === "" ? "" : `?${query}`;
         return `${protocol}//${location.host}${location.pathname}${search}`;
     }
 

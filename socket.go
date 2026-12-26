@@ -100,16 +100,35 @@ func NewSocketFromRequest(ctx context.Context, e *Engine, r *http.Request) (*Soc
 // takeSocketID moves the socket ID a page sent in its URL to the context of the
 // request, so that handlers only see the query parameters of the page.
 func takeSocketID(r *http.Request) *http.Request {
-	id := r.URL.Query().Get(cookieSocketID)
-	if id == "" {
+	if r.URL.RawQuery == "" {
 		return r
 	}
-	query := slices.DeleteFunc(strings.Split(r.URL.RawQuery, "&"), func(param string) bool {
-		return strings.HasPrefix(param, cookieSocketID+"=")
-	})
-	r = r.WithContext(context.WithValue(r.Context(), socketIDKey, SocketID(id)))
+	parts := strings.Split(r.URL.RawQuery, "&")
+	kept := make([]string, 0, len(parts))
+	var id string
+	changed := false
+	for _, param := range parts {
+		rawKey, rawVal, _ := strings.Cut(param, "=")
+		key, err := url.QueryUnescape(rawKey)
+		if err == nil && key == cookieSocketID {
+			changed = true
+			if id == "" && rawVal != "" {
+				if val, err := url.QueryUnescape(rawVal); err == nil && val != "" {
+					id = val
+				}
+			}
+			continue
+		}
+		kept = append(kept, param)
+	}
+	if !changed {
+		return r
+	}
+	if id != "" {
+		r = r.WithContext(context.WithValue(r.Context(), socketIDKey, SocketID(id)))
+	}
 	u := *r.URL
-	u.RawQuery = strings.Join(query, "&")
+	u.RawQuery = strings.Join(kept, "&")
 	r.URL = &u
 	return r
 }
@@ -162,8 +181,7 @@ func socketIDFromReq(r *http.Request) (SocketID, error) {
 	return "", fmt.Errorf("socket id not found in cookie or form data")
 }
 
-// NewSocket creates a new default socket.
-func NewSocket(ctx context.Context, e *Engine, withID SocketID) *Socket {
+func newSocket(e *Engine, withID SocketID) *Socket {
 	s := &Socket{
 		id:            withID,
 		engine:        e,
@@ -176,6 +194,12 @@ func NewSocket(ctx context.Context, e *Engine, withID SocketID) *Socket {
 	if withID == "" {
 		s.id = SocketID(NewID())
 	}
+	return s
+}
+
+// NewSocket creates a new default socket.
+func NewSocket(ctx context.Context, e *Engine, withID SocketID) *Socket {
+	s := newSocket(e, withID)
 	go s.operate(ctx)
 	return s
 }

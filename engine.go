@@ -225,15 +225,17 @@ func (e *Engine) addSocket(sock *Socket, unique bool) bool {
 // before the server noticed it was gone.
 func (e *Engine) connectSocket(ctx context.Context, r *http.Request, c *websocket.Conn) *Socket {
 	if id, err := socketIDFromReq(r); err == nil {
-		sock := NewSocket(ctx, e, id)
+		sock := newSocket(e, id)
 		sock.assignWS(c)
 		if e.addSocket(sock, true) {
+			go sock.operate(ctx)
 			return sock
 		}
 	}
-	sock := NewSocket(ctx, e, SocketID(NewID()))
+	sock := newSocket(e, SocketID(NewID()))
 	sock.assignWS(c)
 	e.AddSocket(sock)
+	go sock.operate(ctx)
 	return sock
 }
 

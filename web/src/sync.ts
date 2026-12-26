@@ -42,12 +42,19 @@ export function currentPage(): Document {
 }
 
 /**
+ * The patches that turn one document's head into another's.
+ */
+export function diffHead(from: Document, to: Document): PatchEvent[] {
+    return diffChildren(from.head, to.head);
+}
+
+/**
  * The patches that turn one page from the server into another.
  */
 export function diffPages(from: Document, to: Document): PatchEvent[] {
     // The html, head and body elements themselves can't be patched.
     return [
-        ...diffChildren(from.head, to.head),
+        ...diffHead(from, to),
         ...diffChildren(from.body, to.body),
     ];
 }
@@ -62,7 +69,12 @@ export function bodyTextChanged(from: Document, to: Document): boolean {
 function diffElement(from: Element, to: Element): PatchEvent[] {
     // What is in these is not the server's, or not all of it.
     const update = to.getAttribute("live-update");
-    if (update !== null && update !== "replace") {
+    if (
+        update !== null &&
+        update !== "replace" &&
+        from.tagName === to.tagName &&
+        from.getAttribute("live-update") === update
+    ) {
         return [];
     }
     if (from.isEqualNode(to)) {

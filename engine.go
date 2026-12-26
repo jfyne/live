@@ -234,11 +234,14 @@ func (e *Engine) connectSocket(ctx context.Context, r *http.Request, c *websocke
 		sock := newSocket(e, id)
 		sock.assignWS(c)
 		sock.canSync = canSync
-		page := sock.restoreRender()
+		sock.renderMu.Lock()
 		if e.addSocket(sock, true) {
+			page := sock.restoreRender()
+			sock.renderMu.Unlock()
 			go sock.operate(ctx)
 			return sock, page
 		}
+		sock.renderMu.Unlock()
 	}
 	sock := newSocket(e, SocketID(NewID()))
 	sock.assignWS(c)

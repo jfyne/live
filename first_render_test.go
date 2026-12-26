@@ -8,7 +8,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/coder/websocket"
 )
@@ -32,8 +31,6 @@ func valueServer(t *testing.T, value *atomic.Value) string {
 // readPatches returns the patches that come before the answer to an event.
 func readPatches(t *testing.T, conn *websocket.Conn) []Patch {
 	t.Helper()
-	// Have the mount finish first, so that the event does not see its state.
-	time.Sleep(50 * time.Millisecond)
 	data, _ := json.Marshal(Event{T: "noop", ID: 1})
 	if err := conn.Write(t.Context(), websocket.MessageText, data); err != nil {
 		t.Fatal(err)
@@ -122,5 +119,38 @@ func TestReconnectOfOldClientSendsNothingNew(t *testing.T) {
 	conn, _ := connectPage(t, valueServer(t, &value), "", "unknown")
 	if patches := readPatches(t, conn); len(patches) != 0 {
 		t.Errorf("got patches %v, want none", patches)
+	}
+}
+
+func TestDuplicateConnectionDoesNotClobberSavedRender(t *testing.T) {
+	var value atomic.Value
+	value.Store("old")
+	h := NewHandler()
+	h.MountHandler = func(ctx context.Context, s *Socket) (any, error) {
+		return value.Load(), nil
+	}
+	h.RenderHandler = func(ctx context.Context, rc *RenderContext) (io.Reader, error) {
+		return strings.NewReader(fmt.Sprintf(`<html><body><p>%v</p></body></html>`, rc.Assigns)), nil
+	}
+	e, url := newIDTestServer(t, h)
+	_, id := loadPage(t, url)
+
+	// Simulate an active connection already holding id while saved state exists.
+	holder := newSocket(e, SocketID(id))
+	e.AddSocket(holder)
+
+	_, data := connectPage(t, url, "?"+cookieSocketID+"="+id, "")
+	if string(data.ID) == id || data.ID == "" {
+		t.Errorf("colliding connection got ID %q, want a new one", data.ID)
+	}
+	if data.Page != "" {
+		t.Errorf("colliding connection got saved page %q, want empty", data.Page)
+	}
+	state, err := e.socketStateStore.Get(SocketID(id))
+	if err != nil {
+		t.Fatalf("saved state missing after collision: %v", err)
+	}
+	if len(state.Render) == 0 {
+		t.Error("colliding connection cleared state.Render of the owning ID")
 	}
 }

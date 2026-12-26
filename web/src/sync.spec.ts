@@ -96,6 +96,20 @@ test("updates text directly in the body", () => {
     expect(document.body.innerHTML).toEqual("b");
 });
 
+test("updates head even when text directly in the body changes", () => {
+    document.head.innerHTML = `<title _l_0_0_0="">old</title>`;
+    show("a");
+    patch("", 4, `<html _l_0=""><head _l_0_0=""><title _l_0_0_0="">new</title></head><body live-rendered="" _l_0_1="">b</body></html>`);
+    expect(document.head.innerHTML).toEqual(`<title _l_0_0_0="">new</title>`);
+    expect(document.body.innerHTML).toEqual("b");
+});
+
+test("replaces a different element that turns into a live-update container", () => {
+    show(`<p _l_0_1_0="">Loading</p>`);
+    sync(`<ul live-update="append" _l_0_1_0=""><li _l_0_1_0_0="">a</li></ul>`);
+    expect(document.body.innerHTML).toEqual(`<ul live-update="append" _l_0_1_0=""><li _l_0_1_0_0="">a</li></ul>`);
+});
+
 test("starts from the DOM when the page is not known", () => {
     const button = (n: number, text: string) => `<button live-click="x" _l_0_1_${n}="">${text}</button>`;
     show(button(0, "a") + button(1, "b"), false);

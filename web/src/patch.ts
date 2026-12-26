@@ -8,6 +8,7 @@ import {
     Sync,
     bodyTextChanged,
     currentPage,
+    diffHead,
     diffPages,
     parsePage,
 } from "./sync";
@@ -50,6 +51,7 @@ export class Patch {
         const from = this.page ?? currentPage();
         const to = parsePage(html);
         if (bodyTextChanged(from, to)) {
+            diffHead(from, to).forEach(Patch.applyPatch);
             document.body.innerHTML = to.body.innerHTML;
         } else {
             diffPages(from, to).forEach(Patch.applyPatch);

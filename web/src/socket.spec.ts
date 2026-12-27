@@ -199,6 +199,37 @@ test("exponential backoff with jitter, cap, reset on patch/stability, code 1001,
     abort.abort();
 });
 
+test("code 1001 marks the page disconnected without redialing; 1012 redials", (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    t.mock.method(console, "warn", () => {});
+
+    let disconnected = 0;
+    const abort = new AbortController();
+    const socket = new Socket(
+        { onDisconnected: () => disconnected++ },
+        { signal: abort.signal, baseDelayMs: 1000, jitter: () => 1 },
+    );
+
+    // Server shutdown or request deadline: 1012 reconnects.
+    socket.dial();
+    FakeWebSocket.last.emit("open", {});
+    const before = FakeWebSocket.instances.length;
+    FakeWebSocket.last.emit("close", { code: 1012, reason: "" });
+    assert.equal(disconnected, 1);
+    t.mock.timers.tick(1000);
+    assert.equal(FakeWebSocket.instances.length, before + 1);
+
+    // DeleteSocket: 1001 stays away, but the page still shows it is disconnected.
+    FakeWebSocket.last.emit("open", {});
+    FakeWebSocket.last.emit("close", { code: 1001, reason: "" });
+    assert.equal(disconnected, 2);
+    t.mock.timers.tick(10_000);
+    assert.equal(FakeWebSocket.instances.length, before + 1);
+
+    socket.close();
+    abort.abort();
+});
+
 test("stale socket events are ignored and close flushes in-flight tracked events", (t) => {
     t.mock.method(console, "warn", () => {});
     let disconnected = 0;

@@ -1,9 +1,9 @@
 module github.com/jfyne/live/examples
 
-go 1.25.0
+go 1.26
 
 require (
-	github.com/coder/websocket v1.8.14
+	github.com/coder/websocket v1.8.17
 	github.com/jfyne/live v0.0.0
 	github.com/maragudk/gomponents v0.22.0
 	gocloud.dev v0.41.0

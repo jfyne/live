@@ -47,7 +47,7 @@ func (c *slowAckConn) Write(b []byte) (int, error) {
 	return n, err
 }
 
-func TestShutdownDuringWriteClosesGoingAway(t *testing.T) {
+func TestShutdownDuringWriteClosesServiceRestart(t *testing.T) {
 	h := staticHandler()
 	h.HandleEvent("ping", func(context.Context, *Socket, Params) (any, error) { return nil, nil })
 	base, shutdown := context.WithCancel(t.Context())
@@ -71,7 +71,40 @@ func TestShutdownDuringWriteClosesGoingAway(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	_, _, err := conn.Read(ctx)
-	if websocket.CloseStatus(err) != websocket.StatusGoingAway {
-		t.Fatalf("read after shutdown during a write = %v (status %d), want going away", err, websocket.CloseStatus(err))
+	if websocket.CloseStatus(err) != websocket.StatusServiceRestart {
+		t.Fatalf("read after shutdown during a write = %v (status %d), want service restart", err, websocket.CloseStatus(err))
+	}
+}
+
+// A clean shutdown, where one context ends both the engine and the requests
+// (as with http.Server.BaseContext on SIGTERM), must close with
+// StatusServiceRestart every time, so the client reconnects. Whichever of the
+// request context or the stopped actor the engine sees first, never 1001.
+func TestShutdownClosesServiceRestart(t *testing.T) {
+	for i := range 50 {
+		h := staticHandler()
+		h.HandleEvent("ping", func(context.Context, *Socket, Params) (any, error) { return nil, nil })
+		ctx, stop := context.WithCancel(context.Background())
+		srv := httptest.NewUnstartedServer(NewHttpHandler(ctx, h))
+		srv.Config.BaseContext = func(net.Listener) context.Context { return ctx }
+		srv.Start()
+
+		conn, _ := connectPage(t, srv.URL, "", "")
+		if i%2 == 1 {
+			writeRaw(t, conn, `{"t":"ping","i":1}`)
+			readAck(t, conn, 1)
+			writeRaw(t, conn, `{"t":"ping","i":2}`)
+		}
+		stop()
+		rctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		var err error
+		for err == nil {
+			_, _, err = conn.Read(rctx)
+		}
+		cancel()
+		srv.Close()
+		if status := websocket.CloseStatus(err); status != websocket.StatusServiceRestart {
+			t.Fatalf("run %d: close after shutdown = %v (status %d), want service restart", i, err, status)
+		}
 	}
 }

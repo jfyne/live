@@ -1095,7 +1095,7 @@ func TestActorReviewRegressions(t *testing.T) {
 			return closed
 		}
 
-		// Shutdown must stay StatusGoingAway (1001), never StatusInternalError (1011).
+		// Shutdown must close with StatusServiceRestart (1012) so clients reconnect, never StatusInternalError (1011).
 		for range 20 {
 			h := staticHandler()
 			h.HandleEvent("ping", func(context.Context, *Socket, Params) (any, error) { return nil, nil })
@@ -1128,8 +1128,8 @@ func TestActorReviewRegressions(t *testing.T) {
 			stop()
 			code := <-closed
 			srv.Close()
-			if code == websocket.StatusInternalError || code != websocket.StatusGoingAway {
-				t.Fatalf("shutdown close status = %d, want %d", code, websocket.StatusGoingAway)
+			if code == websocket.StatusInternalError || code != websocket.StatusServiceRestart {
+				t.Fatalf("shutdown close status = %d, want %d", code, websocket.StatusServiceRestart)
 			}
 		}
 

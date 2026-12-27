@@ -21,7 +21,7 @@ func writeTimeout(ctx context.Context, timeout time.Duration, c *websocket.Conn,
 	// The write is bounded by timeout alone: coder/websocket closes the
 	// connection when a write's context is cancelled mid-frame, so a
 	// shutdown landing during a write would drop the connection instead of
-	// letting the engine close it with StatusGoingAway.
+	// letting the engine close it with StatusServiceRestart.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	defer cancel()
 

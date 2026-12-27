@@ -219,11 +219,12 @@ export class Socket {
             if (this.closed) {
                 return;
             }
+            if (!this.disconnectNotified) {
+                this.callbacks.onDisconnected?.();
+                this.disconnectNotified = true;
+            }
+            // 1001 means the server wants this client to stay away (DeleteSocket).
             if (ev.code !== 1001) {
-                if (!this.disconnectNotified) {
-                    this.callbacks.onDisconnected?.();
-                    this.disconnectNotified = true;
-                }
                 const exp = Math.min(
                     this.baseDelayMs * 2 ** this.reconnectAttempt,
                     this.maxDelayMs,

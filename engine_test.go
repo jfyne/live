@@ -487,7 +487,7 @@ func TestServeWSLifecycleAndErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("wsCtx cancels on disconnect and server cancel closes with StatusGoingAway", func(t *testing.T) {
+	t.Run("wsCtx cancels on disconnect and server cancel closes with StatusServiceRestart", func(t *testing.T) {
 		ctx := t.Context()
 		reqCtx, reqCancel := context.WithCancel(context.Background())
 		mountEntered := make(chan struct{})
@@ -523,13 +523,13 @@ func TestServeWSLifecycleAndErrors(t *testing.T) {
 			t.Fatal("mount handler did not run before cancel")
 		}
 
-		// Cancel request context; server should send StatusGoingAway.
+		// Cancel request context; server should send StatusServiceRestart (1012) so the client reconnects.
 		reqCancel()
 		rctx, rcancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer rcancel()
 		_, _, err = conn.Read(rctx)
-		if status := websocket.CloseStatus(err); status != websocket.StatusGoingAway {
-			t.Errorf("close status = %v (err=%v), want StatusGoingAway", status, err)
+		if status := websocket.CloseStatus(err); status != websocket.StatusServiceRestart {
+			t.Errorf("close status = %v (err=%v), want StatusServiceRestart", status, err)
 		}
 		select {
 		case <-mountCanceled:

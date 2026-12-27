@@ -754,6 +754,17 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 	// Start the actor after EventConnect succeeds so queued mount runs first.
 	sock.startActor(wsCtx)
 
+	// closeStatus is the code for closing once the socket has stopped. The
+	// actor runs on wsCtx, so a done request context (server shutdown, request
+	// deadline) also stops it: close with StatusServiceRestart then, so the
+	// client reconnects, unless the socket was closed with a code of its own.
+	closeStatus := func() websocket.StatusCode {
+		if ctx.Err() != nil && sock.actorCloseStatus.Load() == 0 {
+			return websocket.StatusServiceRestart
+		}
+		return sock.closeStatus()
+	}
+
 	// Internal errors buffered so reader and processor can exit without blocking.
 	internalErrors := make(chan error, 2)
 
@@ -784,7 +795,7 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 	}
 
 	// Separate context for c.Read so parent ctx cancellation lets us send a
-	// StatusGoingAway close frame instead of coder/websocket aborting the TCP
+	// StatusServiceRestart close frame instead of coder/websocket aborting the TCP
 	// connection with EOF before Close runs.
 	readCtx, readCancel := context.WithCancel(context.Background())
 	defer readCancel()
@@ -969,17 +980,17 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 			}
 		default:
 		}
-		c.Close(sock.closeStatus(), "")
+		c.Close(closeStatus(), "")
 		return nil
 	case <-wsCtx.Done():
-		c.Close(websocket.StatusGoingAway, "")
+		c.Close(websocket.StatusServiceRestart, "")
 		return nil
 	}
 	close(mounted)
 
 	drainOnDisconnect := func(retErr error) error {
 		if ctx.Err() != nil {
-			c.Close(websocket.StatusGoingAway, "")
+			c.Close(websocket.StatusServiceRestart, "")
 			return nil
 		}
 		timer := time.NewTimer(disconnectDrainTimeout)
@@ -988,7 +999,7 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 			select {
 			case <-procDone:
 				if ctx.Err() != nil {
-					c.Close(websocket.StatusGoingAway, "")
+					c.Close(websocket.StatusServiceRestart, "")
 					return nil
 				}
 				return retErr
@@ -997,7 +1008,7 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 			select {
 			case <-procDone:
 				if ctx.Err() != nil {
-					c.Close(websocket.StatusGoingAway, "")
+					c.Close(websocket.StatusServiceRestart, "")
 					return nil
 				}
 				return retErr
@@ -1007,14 +1018,14 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 			case err := <-internalErrors:
 				if err != nil {
 					if errors.Is(err, ErrNoSocket) {
-						c.Close(sock.closeStatus(), "")
+						c.Close(closeStatus(), "")
 						return nil
 					}
 					return err
 				}
 			case <-sock.done:
 				if ctx.Err() != nil {
-					c.Close(websocket.StatusGoingAway, "")
+					c.Close(websocket.StatusServiceRestart, "")
 					return nil
 				}
 				if code := sock.closeStatus(); code != websocket.StatusGoingAway {
@@ -1023,7 +1034,7 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 				}
 				return retErr
 			case <-ctx.Done():
-				c.Close(websocket.StatusGoingAway, "")
+				c.Close(websocket.StatusServiceRestart, "")
 				return nil
 			case <-timer.C:
 				return retErr
@@ -1052,7 +1063,7 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 		case err := <-internalErrors:
 			if err != nil {
 				if errors.Is(err, ErrNoSocket) {
-					c.Close(sock.closeStatus(), "")
+					c.Close(closeStatus(), "")
 					return nil
 				}
 				if websocket.CloseStatus(err) != -1 || errors.Is(err, context.Canceled) || errors.Is(err, io.EOF) {
@@ -1070,10 +1081,10 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 				return fmt.Errorf("internal error: %w", err)
 			}
 		case <-sock.done:
-			c.Close(sock.closeStatus(), "")
+			c.Close(closeStatus(), "")
 			return nil
 		case <-ctx.Done():
-			c.Close(websocket.StatusGoingAway, "")
+			c.Close(websocket.StatusServiceRestart, "")
 			return nil
 		}
 	}

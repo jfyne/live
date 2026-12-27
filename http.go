@@ -18,7 +18,11 @@ func httpContext(w http.ResponseWriter, r *http.Request) context.Context {
 }
 
 func writeTimeout(ctx context.Context, timeout time.Duration, c *websocket.Conn, msg Event) error {
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	// The write is bounded by timeout alone: coder/websocket closes the
+	// connection when a write's context is cancelled mid-frame, so a
+	// shutdown landing during a write would drop the connection instead of
+	// letting the engine close it with StatusGoingAway.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	defer cancel()
 
 	data, err := json.Marshal(&msg)

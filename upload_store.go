@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"io/fs"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"time"
@@ -171,9 +170,8 @@ func removeStored(u *Upload) {
 	if u == nil || u.key == "" || u.store == nil || u.kept {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), uploadStoreTimeout)
-	defer cancel()
-	if err := u.store.Remove(ctx, u.key); err != nil {
-		slog.Warn("remove staged upload", "key", u.key, "err", err)
-	}
+	store, key := u.store, u.key
+	safeStoreCleanup("remove", "", func(ctx context.Context) error {
+		return store.Remove(ctx, key)
+	})
 }

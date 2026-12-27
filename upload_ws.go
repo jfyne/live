@@ -1,6 +1,7 @@
 package live
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"runtime/debug"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -33,12 +35,19 @@ import (
 //     answer to the frame that completes the declared size is
 //     {"ref":1,"bytes":n,"done":true} once the content type has been checked,
 //     or {"ref":1,"error":"..."}.
-//  4. When every file is done the client sends the form's submit event. The
-//     server handles frames in the order they arrive, so the files are staged
-//     before the submit handler runs.
+//  4. When every file is done the client sends the form's submit event, with
+//     the refs of its files in "u". The server handles frames in the order
+//     they arrive, so the files are staged before the submit handler runs. If
+//     one of them has been dropped meanwhile, the handler does not run: the
+//     server answers {"submit":7,"error":"..."} before the ack, and drops the
+//     rest of the batch.
 //
 // A client stops files with {"op":"cancel","refs":[1]}, which also removes
-// files of those refs that are already complete. When the server drops a file
+// files of those refs that are already complete, keeping only the entries of
+// refused files for their errors. The reader interrupts the store calls of
+// files a cancel or replacing start covers as soon as it reads it. A ref names
+// one file at a time: a start that reuses the ref of a complete file retires
+// it. When the server drops a file
 // the client is still sending, for example because a validation no longer
 // lists it, it answers {"ref":1,"error":"..."}; a frame for a ref it does not
 // know is answered the same way. A malformed control event is answered with an
@@ -88,10 +97,13 @@ type uploadStartFile struct {
 
 // uploadReply is the server's answer about one file.
 type uploadReply struct {
-	Ref   uint32 `json:"ref"`
-	Bytes int64  `json:"bytes,omitempty"`
-	Done  bool   `json:"done,omitempty"`
-	Error string `json:"error,omitempty"`
+	Ref uint32 `json:"ref,omitempty"`
+	// Submit is the ID of a submit event that was not run because a file
+	// it was sent with is no longer staged.
+	Submit int    `json:"submit,omitempty"`
+	Bytes  int64  `json:"bytes,omitempty"`
+	Done   bool   `json:"done,omitempty"`
+	Error  string `json:"error,omitempty"`
 }
 
 // wsUpload is a file being received over the websocket. Its first bytes are
@@ -111,6 +123,9 @@ type wsUpload struct {
 
 	// upload is the entry of the file. It is guarded by the socket's uploadMu.
 	upload *Upload
+
+	// busy is set while a store call for the file is running.
+	busy atomic.Bool
 
 	mu     sync.Mutex
 	writer UploadWriter
@@ -142,6 +157,10 @@ func (w *wsUpload) write(data []byte) writeResult {
 	if w.closed {
 		return writeResult{err: ErrUploadCancelled}
 	}
+	if w.ctx.Err() != nil {
+		// Interrupted by a cancel, a replacing start or a stalled queue.
+		return w.failLocked(ErrUploadCancelled)
+	}
 	if w.maxChunk > 0 && int64(len(data)) > w.maxChunk {
 		return w.failLocked(&UploadError{additional: w.info.Name, err: ErrUploadMalformed})
 	}
@@ -164,7 +183,11 @@ func (w *wsUpload) write(data []byte) writeResult {
 		}
 		w.typ = typ
 		w.info.Type = typ
-		writer, err := w.store.Create(w.ctx, w.info)
+		var writer UploadWriter
+		err = w.storeCall(func() (err error) {
+			writer, err = w.store.Create(w.ctx, w.info)
+			return err
+		})
 		if err != nil {
 			return w.storeFailLocked("create", err)
 		}
@@ -175,14 +198,22 @@ func (w *wsUpload) write(data []byte) writeResult {
 		data, w.pending = w.pending, nil
 	}
 	if len(data) > 0 {
-		if _, err := w.writer.Write(data); err != nil {
+		err := w.storeCall(func() error {
+			_, err := w.writer.Write(data)
+			return err
+		})
+		if err != nil {
 			return w.storeFailLocked("write", err)
 		}
 	}
 	if w.written < w.info.Size {
 		return writeResult{written: w.written, typ: w.typ}
 	}
-	key, err := w.writer.Commit(w.ctx)
+	var key string
+	err := w.storeCall(func() (err error) {
+		key, err = w.writer.Commit(w.ctx)
+		return err
+	})
 	if err == nil && key == "" {
 		err = errors.New("store committed the file without a key")
 	}
@@ -207,6 +238,35 @@ func (w *wsUpload) storeFailLocked(op string, err error) writeResult {
 	return w.failLocked(&UploadError{additional: w.info.Name, err: ErrUploadFailed})
 }
 
+// storeCall runs a call into the store, marking the file busy for the stall
+// check and turning a panic into an error, so a faulty store cannot take down
+// the event processor.
+func (w *wsUpload) storeCall(call func() error) (err error) {
+	w.busy.Store(true)
+	defer w.busy.Store(false)
+	defer func() {
+		if rec := recover(); rec != nil {
+			err = fmt.Errorf("store panic: %v\n%s", rec, debug.Stack())
+		}
+	}()
+	return call()
+}
+
+// safeStoreCleanup runs a store cleanup call, logging an error or panic
+// instead of passing it on: cleanup runs on handlers and on teardown.
+func safeStoreCleanup(op string, socket SocketID, call func(ctx context.Context) error) {
+	ctx, cancel := context.WithTimeout(context.Background(), uploadStoreTimeout)
+	defer cancel()
+	defer func() {
+		if rec := recover(); rec != nil {
+			slog.Error("upload store "+op+" panic", "socket", socket, "panic", rec, "stack", string(debug.Stack()))
+		}
+	}()
+	if err := call(ctx); err != nil {
+		slog.Warn("upload store "+op, "socket", socket, "err", err)
+	}
+}
+
 func (w *wsUpload) failLocked(err error) writeResult {
 	w.discardLocked()
 	return writeResult{err: err}
@@ -218,22 +278,17 @@ func (w *wsUpload) discardLocked() {
 	w.closed = true
 	w.pending = nil
 	w.cancel()
-	if w.writer == nil && w.key == "" {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), uploadStoreTimeout)
-	defer cancel()
 	if w.writer != nil {
-		if err := w.writer.Abort(ctx); err != nil {
-			slog.Warn("upload store abort", "socket", w.info.SocketID, "file", w.info.Name, "err", err)
-		}
+		writer := w.writer
 		w.writer = nil
+		safeStoreCleanup("abort", w.info.SocketID, writer.Abort)
 	}
 	if w.key != "" {
-		if err := w.store.Remove(ctx, w.key); err != nil {
-			slog.Warn("upload store remove", "socket", w.info.SocketID, "key", w.key, "err", err)
-		}
+		key := w.key
 		w.key = ""
+		safeStoreCleanup("remove", w.info.SocketID, func(ctx context.Context) error {
+			return w.store.Remove(ctx, key)
+		})
 	}
 }
 
@@ -255,6 +310,7 @@ func (e *Engine) handleUploadControl(ctx, uploadCtx context.Context, sock *Socke
 	if err := json.Unmarshal(msg.Data, &c); err != nil {
 		return fmt.Errorf("%w: %w", ErrUploadMalformed, err)
 	}
+	sock.releaseUploadIntent(c)
 	switch c.Op {
 	case "start":
 		e.startUploads(uploadCtx, sock, c.Files)
@@ -266,13 +322,13 @@ func (e *Engine) handleUploadControl(ctx, uploadCtx context.Context, sock *Socke
 	return sock.Render(ctx)
 }
 
-// recoverUpload turns a panic in upload handling, for example in a
-// DetectContentType callback, into an internal error that closes the socket
-// instead of the process.
+// recoverUpload turns a panic in upload handling into an internal error that
+// closes the socket instead of the process. The panic is logged; the error
+// the client is sent carries none of it.
 func recoverUpload(sock *Socket, err *error) {
 	if rec := recover(); rec != nil {
 		slog.Error("socket upload panic", "socket", sock.ID(), "panic", rec, "stack", string(debug.Stack()))
-		*err = fmt.Errorf("socket upload panic: %v", rec)
+		*err = fmt.Errorf("socket upload panic: %w", ErrUploadFailed)
 	}
 }
 
@@ -296,8 +352,21 @@ func (e *Engine) startUploads(ctx context.Context, sock *Socket, files []uploadS
 	}
 
 	// Replace the entries of these fields, so the files staged for other
-	// fields count toward MaxUploadSize.
+	// fields count toward MaxUploadSize. A ref names one file at a time:
+	// complete files the client sent under a ref it now reuses can no longer
+	// be cancelled or reported by it.
 	sock.uploadMu.Lock()
+	refs := make(map[uint32]bool, len(files))
+	for _, f := range files {
+		refs[f.Ref] = true
+	}
+	for _, list := range sock.uploads {
+		for _, u := range list {
+			if u.ref == 0 && refs[u.wsRef] {
+				u.wsRef = 0
+			}
+		}
+	}
 	var dropped []*Upload
 	var staged int64
 	for config, list := range sock.uploads {
@@ -339,13 +408,11 @@ func (e *Engine) startUploads(ctx context.Context, sock *Socket, files []uploadS
 		files := byField[field]
 		config := sock.uploadConfig(field)
 		if config == nil {
-			var entries []*Upload
+			// Refuse without keeping an entry, so arbitrary field names
+			// cannot grow the socket's state.
 			for _, f := range files {
-				err := &UploadError{additional: cleanUploadName(f.Name), err: ErrUploadNotFound}
-				entries = append(entries, &Upload{Name: cleanUploadName(f.Name), Size: f.Size, Errors: []error{err}})
-				refuse(f.Ref, err)
+				refuse(f.Ref, &UploadError{additional: cleanUploadName(f.Name), err: ErrUploadNotFound})
 			}
-			sock.setUploads(field, entries)
 			continue
 		}
 		var entries []*Upload
@@ -429,6 +496,71 @@ func (s *Socket) beginUpload(ctx context.Context, config *UploadConfig, u *Uploa
 	u.ref = ref
 	u.wsRef = ref
 	s.uploadRefs[ref] = w
+	if s.uploadIntentRefs[ref] > 0 || s.uploadIntentFields[config.Name] > 0 {
+		// A cancel or replacing start for it is already queued.
+		w.cancel()
+	}
+	return nil
+}
+
+// checkSubmittedUploads reports why a submit sent with the files of refs must
+// not run: one of them is not staged as a complete file without errors. The
+// files of a refused submit are dropped, so a later submit cannot consume
+// part of its batch.
+func (s *Socket) checkSubmittedUploads(refs []uint32) error {
+	if len(refs) == 0 {
+		return nil
+	}
+	s.uploadMu.Lock()
+	var refusal error
+	for _, ref := range refs {
+		u := s.uploadByRefLocked(ref)
+		switch {
+		case u == nil:
+			refusal = &UploadError{err: ErrUploadCancelled}
+		case len(u.Errors) > 0:
+			refusal = u.Errors[0]
+		case !u.staged():
+			refusal = &UploadError{additional: u.Name, err: ErrUploadIncomplete}
+		}
+		if refusal != nil {
+			break
+		}
+	}
+	if refusal == nil {
+		s.uploadMu.Unlock()
+		return nil
+	}
+	var dropped []*Upload
+	for config, list := range s.uploads {
+		kept := list[:0:0]
+		for _, u := range list {
+			if u.wsRef != 0 && slices.Contains(refs, u.wsRef) {
+				dropped = append(dropped, u)
+				continue
+			}
+			kept = append(kept, u)
+		}
+		s.uploads[config] = kept
+	}
+	writers := s.detachWritersLocked(dropped)
+	s.uploadMu.Unlock()
+	discardUploads(dropped, writers)
+	return refusal
+}
+
+// uploadByRefLocked returns the entry of the file sent under ref.
+func (s *Socket) uploadByRefLocked(ref uint32) *Upload {
+	if ref == 0 {
+		return nil
+	}
+	for _, list := range s.uploads {
+		for _, u := range list {
+			if u.wsRef == ref {
+				return u
+			}
+		}
+	}
 	return nil
 }
 
@@ -439,11 +571,18 @@ func (s *Socket) setUploads(config string, entries []*Upload) {
 	if s.uploads == nil {
 		s.uploads = UploadContext{}
 	}
+	for _, u := range entries {
+		if u.id == 0 {
+			u.id = s.nextUploadIDLocked()
+		}
+	}
 	s.uploads[config] = append(s.uploads[config], entries...)
 }
 
 // cancelUploads stops receiving the files with refs, and removes their entries
-// and staged files, including those already complete.
+// and stored files, including those already complete. An entry with errors
+// stays, without its ref, so the reason a file was refused is still rendered
+// after the client cancels the rest of its batch.
 func (e *Engine) cancelUploads(sock *Socket, refs []uint32) {
 	sock.uploadMu.Lock()
 	var dropped []*Upload
@@ -451,6 +590,11 @@ func (e *Engine) cancelUploads(sock *Socket, refs []uint32) {
 		kept := list[:0:0]
 		for _, u := range list {
 			if u.wsRef != 0 && slices.Contains(refs, u.wsRef) {
+				if u.ref == 0 && refused(u) {
+					u.wsRef = 0
+					kept = append(kept, u)
+					continue
+				}
 				dropped = append(dropped, u)
 				continue
 			}
@@ -461,6 +605,134 @@ func (e *Engine) cancelUploads(sock *Socket, refs []uint32) {
 	writers := sock.detachWritersLocked(dropped)
 	sock.uploadMu.Unlock()
 	discardUploads(dropped, writers)
+}
+
+// interruptUploadsLocked cancels the store calls of the files being received
+// under refs, or for fields, without waiting for them. uploadMu is held.
+func (s *Socket) interruptUploadsLocked(refs []uint32, fields []string) {
+	for _, w := range s.uploadRefs {
+		if slices.Contains(refs, w.ref) || slices.Contains(fields, w.info.Field) {
+			w.cancel()
+		}
+	}
+}
+
+// refused reports whether u has an error other than being cancelled.
+func refused(u *Upload) bool {
+	for _, err := range u.Errors {
+		if !errors.Is(err, ErrUploadCancelled) {
+			return true
+		}
+	}
+	return false
+}
+
+// interruptStalledUploads cancels every file being received when one of them
+// is stuck in a store call. It runs when the event queue has stayed full,
+// which stops the reader from seeing a disconnect or a cancel, and reports
+// whether anything was cancelled.
+func (s *Socket) interruptStalledUploads() bool {
+	s.uploadMu.Lock()
+	defer s.uploadMu.Unlock()
+	stalled := false
+	for _, w := range s.uploadRefs {
+		if w.busy.Load() {
+			stalled = true
+			break
+		}
+	}
+	if !stalled {
+		return false
+	}
+	for _, w := range s.uploadRefs {
+		w.cancel()
+	}
+	return true
+}
+
+// peekUploadControl runs on the websocket reader, ahead of the event queue.
+// It interrupts the files a control event is about to cancel or replace, so
+// the event is not stuck behind a store call that waits for it, and keeps the
+// event's intent until the event is handled, in order, so a file it covers
+// that only starts meanwhile is interrupted as it starts. Other events are
+// ignored.
+func (s *Socket) peekUploadControl(data []byte) {
+	if !bytes.Contains(data, []byte(eventUpload)) {
+		return
+	}
+	c, ok := parseUploadControl(data)
+	if !ok {
+		return
+	}
+	refs, fields := c.intent()
+	if len(refs) == 0 && len(fields) == 0 {
+		return
+	}
+	s.uploadMu.Lock()
+	defer s.uploadMu.Unlock()
+	if s.uploadIntentRefs == nil {
+		s.uploadIntentRefs = map[uint32]int{}
+		s.uploadIntentFields = map[string]int{}
+	}
+	for _, r := range refs {
+		s.uploadIntentRefs[r]++
+	}
+	for _, f := range fields {
+		s.uploadIntentFields[f]++
+	}
+	s.interruptUploadsLocked(refs, fields)
+}
+
+// releaseUploadIntent forgets the intent peekUploadControl kept for c, which
+// is being handled now.
+func (s *Socket) releaseUploadIntent(c uploadControl) {
+	refs, fields := c.intent()
+	s.uploadMu.Lock()
+	defer s.uploadMu.Unlock()
+	for _, r := range refs {
+		if s.uploadIntentRefs[r] <= 1 {
+			delete(s.uploadIntentRefs, r)
+		} else {
+			s.uploadIntentRefs[r]--
+		}
+	}
+	for _, f := range fields {
+		if s.uploadIntentFields[f] <= 1 {
+			delete(s.uploadIntentFields, f)
+		} else {
+			s.uploadIntentFields[f]--
+		}
+	}
+}
+
+// parseUploadControl reads an upload control event from a websocket message.
+func parseUploadControl(data []byte) (uploadControl, bool) {
+	var m Event
+	if err := json.Unmarshal(data, &m); err != nil || m.T != eventUpload {
+		return uploadControl{}, false
+	}
+	var c uploadControl
+	if err := json.Unmarshal(m.Data, &c); err != nil {
+		return uploadControl{}, false
+	}
+	return c, true
+}
+
+// intent returns the refs a cancel stops and the fields a start replaces.
+func (c uploadControl) intent() ([]uint32, []string) {
+	switch c.Op {
+	case "cancel":
+		return c.Refs, nil
+	case "start":
+		fields := make([]string, 0, len(c.Files))
+		for _, f := range c.Files {
+			if !slices.Contains(fields, f.Field) {
+				fields = append(fields, f.Field)
+			}
+		}
+		return nil, fields
+	}
+	return nil, nil
 }
 
 // handleUploadChunk handles a binary frame carrying part of a file. It runs on

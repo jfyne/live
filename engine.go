@@ -26,6 +26,11 @@ import (
 // client events to finish after the websocket read loop terminates.
 var disconnectDrainTimeout = 5 * time.Second
 
+// uploadStallTimeout is how long the websocket reader waits on a full event
+// queue, while a store call holds up the processor, before it interrupts the
+// files being received.
+var uploadStallTimeout = 30 * time.Second
+
 // EngineConfig applies configuration to an engine.
 type EngineConfig func(e *Engine) error
 
@@ -806,6 +811,35 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 		}
 	}
 
+	// enqueue queues a frame for the processor. While the queue stays full
+	// and a store call holds the processor up, the files being received are
+	// interrupted every uploadStallTimeout, so the reader gets to see a
+	// cancel or a disconnect. Other work is waited for as before.
+	enqueue := func(f frame) bool {
+		select {
+		case incoming <- f:
+			return true
+		case <-wsCtx.Done():
+			return false
+		default:
+		}
+		stall := time.NewTimer(uploadStallTimeout)
+		defer stall.Stop()
+		for {
+			select {
+			case incoming <- f:
+				return true
+			case <-wsCtx.Done():
+				return false
+			case <-stall.C:
+				if sock.interruptStalledUploads() {
+					slog.Warn("interrupted uploads stuck in the upload store", "socket", sock.ID(), "after", uploadStallTimeout)
+				}
+				stall.Reset(uploadStallTimeout)
+			}
+		}
+	}
+
 	// Read frames from the websocket connection without blocking on actor work.
 	go func() {
 		defer closeIncoming()
@@ -817,9 +851,11 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 				readClosed <- err
 				return
 			}
-			select {
-			case incoming <- frame{binary: t == websocket.MessageBinary, data: d}:
-			case <-wsCtx.Done():
+			f := frame{binary: t == websocket.MessageBinary, data: d}
+			if !f.binary {
+				sock.peekUploadControl(d)
+			}
+			if !enqueue(f) {
 				return
 			}
 		}
@@ -865,8 +901,16 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 				}
 				continue
 			}
-			var evErr, renderErr error
+			var evErr, renderErr, uploadsErr error
 			doErr := sock.do(wsCtx, func(actorCtx context.Context) {
+				// A submit runs only when the files it was sent with are
+				// still staged: a validation, cancel or other form may have
+				// dropped one after the client saw it done.
+				if uploadsErr = sock.checkSubmittedUploads(m.uploads); uploadsErr != nil {
+					// The refusal dropped the batch: show it.
+					renderErr = sock.renderDirect(actorCtx)
+					return
+				}
 				switch m.T {
 				case EventParams:
 					evErr = e.CallParams(actorCtx, sock, m)
@@ -880,6 +924,9 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 					sendInternalErr(fmt.Errorf("socket handle error: %w", doErr))
 				}
 				return
+			}
+			if uploadsErr != nil {
+				sendUploadReplies(sock, []uploadReply{{Submit: m.ID, Error: uploadsErr.Error()}})
 			}
 			if evErr != nil {
 				switch {

@@ -34,6 +34,8 @@ type Event struct {
 	Data        json.RawMessage `json:"d,omitempty"`
 	SelfData    any             `json:"s,omitempty"`
 	rawSelfData json.RawMessage
+	// uploads are the refs of the files a submit expects to be staged.
+	uploads []uint32
 }
 
 // UnmarshalJSON keeps standard json.Unmarshal decoding for SelfData (so classic
@@ -47,6 +49,7 @@ func (e *Event) UnmarshalJSON(b []byte) error {
 		ID       int             `json:"i,omitempty"`
 		Data     json.RawMessage `json:"d,omitempty"`
 		SelfData json.RawMessage `json:"s,omitempty"`
+		Uploads  []uint32        `json:"u,omitempty"`
 	}
 	var w wireEvent
 	if err := json.Unmarshal(b, &w); err != nil {
@@ -55,6 +58,7 @@ func (e *Event) UnmarshalJSON(b []byte) error {
 	e.T = w.T
 	e.ID = w.ID
 	e.Data = w.Data
+	e.uploads = w.Uploads
 	e.SelfData = nil
 	e.rawSelfData = nil
 	if len(w.SelfData) > 0 {

@@ -6,12 +6,14 @@ export const EventUpload = "live:upload";
 /** Length of the big-endian file ref at the start of every binary frame. */
 const refLength = 4;
 
-/** Chunks of a batch the client sends before waiting for the server's acks. */
+/** Frames of a batch the client sends before waiting for the server's acks. */
 const windowChunks = 4;
 
 /** The server's answer about one file. */
 export interface UploadReply {
-    ref: number;
+    ref?: number;
+    /** A submit the server did not run because one of its files is gone. */
+    submit?: number;
     bytes?: number;
     done?: boolean;
     error?: string;
@@ -46,6 +48,8 @@ interface Entry {
     file: File;
     sent: number;
     acked: number;
+    /** End offsets of the frames sent and not acked yet. */
+    inflight: number[];
     done: boolean;
     batch: Batch;
 }
@@ -55,7 +59,7 @@ interface Batch {
     settled: boolean;
     wake: (() => void) | undefined;
     cleanup: () => void;
-    resolve: () => void;
+    resolve: (refs: number[]) => void;
     reject: (err: Error) => void;
 }
 
@@ -67,6 +71,7 @@ interface Batch {
 export class Uploader {
     private readonly transport: UploadTransport;
     private readonly active = new Map<number, Entry>();
+    private readonly submits = new Map<number, (err: Error) => void>();
     private nextRef = 1;
 
     constructor(transport: UploadTransport) {
@@ -83,13 +88,15 @@ export class Uploader {
     }
 
     /**
-     * Upload files and resolve once the server has every one of them. Reject
-     * when the server refuses a file, the connection drops, or signal aborts.
+     * Upload files and resolve, with their refs, once the server has every
+     * one of them. Send the refs with the submit (LiveEvent.uploads) so the
+     * server only runs it while it still holds every file. Reject when the
+     * server refuses a file, the connection drops, or signal aborts.
      */
-    public upload(files: UploadFile[], signal?: AbortSignal): Promise<void> {
-        return new Promise<void>((resolve, reject) => {
+    public upload(files: UploadFile[], signal?: AbortSignal): Promise<number[]> {
+        return new Promise<number[]>((resolve, reject) => {
             if (files.length === 0) {
-                resolve();
+                resolve([]);
                 return;
             }
             const batch: Batch = {
@@ -122,6 +129,7 @@ export class Uploader {
                     file,
                     sent: 0,
                     acked: 0,
+                    inflight: [],
                     done: false,
                     batch,
                 };
@@ -174,6 +182,15 @@ export class Uploader {
             return;
         }
         const reply = data as UploadReply;
+        if (typeof reply.submit === "number") {
+            const refused = this.submits.get(reply.submit);
+            this.submits.delete(reply.submit);
+            refused?.(new Error(reply.error ?? "upload failed"));
+            return;
+        }
+        if (typeof reply.ref !== "number") {
+            return;
+        }
         const entry = this.active.get(reply.ref);
         if (entry === undefined) {
             return;
@@ -190,11 +207,28 @@ export class Uploader {
             entry.done = true;
             entry.acked = entry.file.size;
         }
+        while (entry.inflight.length > 0 && entry.inflight[0] <= entry.acked) {
+            entry.inflight.shift();
+        }
         this.wake(batch);
         if (!batch.settled && batch.entries.every((e) => e.done)) {
             this.settle(batch);
-            batch.resolve();
+            batch.resolve(batch.entries.map((e) => e.ref));
         }
+    }
+
+    /**
+     * Call onRefused if the server refuses to run the submit event with id
+     * because a file it was sent with is gone. The server answers before it
+     * acks the event: call submitAcked on its ack.
+     */
+    public watchSubmit(id: number, onRefused: (err: Error) => void): void {
+        this.submits.set(id, onRefused);
+    }
+
+    /** Stop watching the submit event with id, which has been acked. */
+    public submitAcked(id: number): void {
+        this.submits.delete(id);
     }
 
     /**
@@ -202,6 +236,7 @@ export class Uploader {
      * connection drops.
      */
     public connectionLost(): void {
+        this.submits.clear();
         const batches = new Set<Batch>();
         for (const entry of this.active.values()) {
             batches.add(entry.batch);
@@ -220,11 +255,11 @@ export class Uploader {
         return ref;
     }
 
-    /** Bytes of the batch sent and not yet acked. */
+    /** Frames of the batch sent and not yet acked. */
     private unacked(batch: Batch): number {
         let n = 0;
         for (const e of batch.entries) {
-            n += e.sent - e.acked;
+            n += e.inflight.length;
         }
         return n;
     }
@@ -235,7 +270,7 @@ export class Uploader {
                 if (batch.settled) {
                     return;
                 }
-                if (this.unacked(batch) >= chunk * windowChunks) {
+                if (this.unacked(batch) >= windowChunks) {
                     await new Promise<void>((resolve) => {
                         batch.wake = resolve;
                     });
@@ -258,6 +293,7 @@ export class Uploader {
                     throw new Error("connection not ready for upload");
                 }
                 entry.sent += content.byteLength;
+                entry.inflight.push(entry.sent);
             }
         }
     }

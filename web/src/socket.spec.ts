@@ -396,9 +396,11 @@ test("pagehide cleanly closes socket and pageshow reconnects including BFCache r
 test("reads the upload chunk size, routes upload replies and reports a lost connection", () => {
     const upload: LiveEvent[] = [];
     const other: LiveEvent[] = [];
+    const acks: number[] = [];
     let lost = 0;
     const socket = new Socket({
         onUpload: (ev) => upload.push(ev),
+        onAck: (ev) => acks.push(ev.id),
         onEvent: (ev) => other.push(ev),
         onConnectionLost: () => {
             lost++;
@@ -419,6 +421,10 @@ test("reads the upload chunk size, routes upload replies and reports a lost conn
     conn.message("live:upload", { ref: 1, bytes: 4 });
     assert.equal(upload.length, 1);
     assert.equal(other.length, 0);
+
+    // Every ack is reported, tracked or not, for submit watchers.
+    conn.emit("message", { data: JSON.stringify({ t: "ack", i: 42 }) });
+    assert.deepEqual(acks, [42]);
 
     const lostBefore = lost;
     conn.emit("close", { code: 1006, reason: "" });

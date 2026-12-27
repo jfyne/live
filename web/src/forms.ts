@@ -1,6 +1,6 @@
 type FormControl = HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
 
-const NON_EDITABLE_TYPES = new Set(["submit", "button", "reset", "image", "file", "hidden"]);
+const NON_EDITABLE_TYPES = new Set(["submit", "button", "reset", "image", "file"]);
 
 interface FieldSnapshot {
     el: FormControl;
@@ -37,13 +37,30 @@ function isEditableControl(el: Element): el is FormControl {
     )) {
         return false;
     }
-    if (el.name === "" || el.disabled) {
+    if (el.name === "") {
         return false;
     }
     if (el instanceof HTMLInputElement && NON_EDITABLE_TYPES.has(el.type)) {
         return false;
     }
     return true;
+}
+
+function isDisabledControl(el: FormControl): boolean {
+    if (el.disabled || el.matches(":disabled")) {
+        return true;
+    }
+    // Fallback for DOM implementations (such as happy-dom) that do not
+    // propagate ancestor <fieldset disabled> into :disabled.
+    let fieldset = el.closest("fieldset[disabled]");
+    while (fieldset !== null) {
+        const firstLegend = Array.from(fieldset.children).find((c) => c.tagName === "LEGEND");
+        if (!firstLegend || !firstLegend.contains(el)) {
+            return true;
+        }
+        fieldset = fieldset.parentElement?.closest("fieldset[disabled]") ?? null;
+    }
+    return false;
 }
 
 function readSelection(el: FormControl): {
@@ -123,7 +140,7 @@ export class Forms {
 
             const entries: FieldSnapshot[] = [];
             for (const el of Array.from(form.elements)) {
-                if (!isEditableControl(el)) {
+                if (!isEditableControl(el) || isDisabledControl(el)) {
                     continue;
                 }
                 const sel = readSelection(el);
@@ -168,8 +185,13 @@ export class Forms {
                     const index = nameCounts.get(snap.name) ?? 0;
                     nameCounts.set(snap.name, index + 1);
 
-                    // Skip controls that were not replaced by the patch.
-                    if (snap.el.isConnected && snap.el.form === form) {
+                    // Skip controls that were not replaced by the patch, except a
+                    // user-selected radio that a partial group patch may have unchecked.
+                    if (
+                        snap.el.isConnected &&
+                        snap.el.form === form &&
+                        !(snap.type === "radio" && snap.checkedDirty && snap.checked)
+                    ) {
                         continue;
                     }
 

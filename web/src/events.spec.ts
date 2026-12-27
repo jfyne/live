@@ -97,7 +97,7 @@ test("Live.init skips non-live pages, initializes live pages, and destroy tears 
     assert.equal(ws.sent.length, 1);
 });
 
-test("root delegation handles nested click targets, zero *-wired attrs, dynamic live-value-*, keys, patch, and popstate", () => {
+test("element wiring handles nested click targets, zero *-wired attrs, dynamic live-value-*, keys, patch, and popstate", () => {
     const { transport, sent, tracked } = makeTransport();
     const abort = new AbortController();
     let mountedCount = 0;
@@ -454,4 +454,26 @@ test("suppresses focus/blur while hydrating and clears loading class when offlin
     assert.equal(patchEl.classList.contains("live-patch-loading"), false);
     events2.destroy();
     abort2.abort();
+});
+
+test("live-change fires even when an ancestor wrapper stops input propagation", () => {
+    const { transport, tracked } = makeTransport();
+    const abort = new AbortController();
+    const events = new Events(transport, new EventDispatch(), abort.signal);
+
+    document.body.innerHTML = `
+        <form id="f" live-change="chg">
+            <span id="w"><input id="i" name="q" value="hi" /></span>
+        </form>
+    `;
+    document.getElementById("w")!.addEventListener("input", (e) => e.stopPropagation());
+    events.init();
+
+    document.getElementById("i")!.dispatchEvent(new Event("input", { bubbles: true }));
+    assert.equal(tracked.length, 1);
+    assert.equal(tracked[0].ev.typ, "chg");
+    assert.deepEqual(tracked[0].ev.data, { q: "hi" });
+
+    events.destroy();
+    abort.abort();
 });

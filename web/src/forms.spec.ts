@@ -103,7 +103,6 @@ test("hydrate respects server updates to untouched checkboxes, disabled fields, 
             <input id="s" type="submit" name="go" value="Save" />
             <input id="b" type="button" name="btn" value="Old" />
             <input id="r" type="reset" name="rst" value="Reset" />
-            <input id="h" type="hidden" name="tok" value="v1" />
         </form>
     `;
     forms.dehydrate();
@@ -115,7 +114,6 @@ test("hydrate respects server updates to untouched checkboxes, disabled fields, 
             <input id="s" type="submit" name="go" value="Saved" />
             <input id="b" type="button" name="btn" value="New" />
             <input id="r" type="reset" name="rst" value="Clear" />
-            <input id="h" type="hidden" name="tok" value="v2" />
         </form>
     `;
     forms.hydrate();
@@ -125,7 +123,79 @@ test("hydrate respects server updates to untouched checkboxes, disabled fields, 
     assert.equal((document.getElementById("s") as HTMLInputElement).value, "Saved");
     assert.equal((document.getElementById("b") as HTMLInputElement).value, "New");
     assert.equal((document.getElementById("r") as HTMLInputElement).value, "Clear");
-    assert.equal((document.getElementById("h") as HTMLInputElement).value, "v2");
+});
+
+test("hydrate preserves script-updated hidden inputs", () => {
+    const forms = new Forms();
+    document.body.innerHTML = `<form id="f"><input id="i" type="hidden" name="rating" value="0" /></form>`;
+    (document.getElementById("i") as HTMLInputElement).value = "4";
+    forms.dehydrate();
+
+    document.body.innerHTML = `<form id="f"><input id="i" type="hidden" name="rating" value="0" class="x" /></form>`;
+    forms.hydrate();
+    assert.equal((document.getElementById("i") as HTMLInputElement).value, "4");
+});
+
+test("hydrate preserves typed text when the server disables the field", () => {
+    const forms = new Forms();
+    document.body.innerHTML = `<form id="f"><input id="i" name="q" value="" /></form>`;
+    (document.getElementById("i") as HTMLInputElement).value = "typed";
+    forms.dehydrate();
+
+    document.body.innerHTML = `<form id="f"><input id="i" name="q" disabled value="" /></form>`;
+    forms.hydrate();
+    assert.equal((document.getElementById("i") as HTMLInputElement).value, "typed");
+});
+
+test("hydrate respects server updates inside disabled fieldsets but keeps first-legend controls", () => {
+    const forms = new Forms();
+    document.body.innerHTML = `
+        <form id="f">
+            <fieldset disabled>
+                <legend><input id="l" name="title" value="old" /></legend>
+                <input id="i" name="q" value="10" />
+            </fieldset>
+        </form>
+    `;
+    (document.getElementById("l") as HTMLInputElement).value = "edited";
+    forms.dehydrate();
+
+    document.body.innerHTML = `
+        <form id="f">
+            <fieldset disabled>
+                <legend><input id="l" name="title" value="old" class="x" /></legend>
+                <input id="i" name="q" value="25" />
+            </fieldset>
+        </form>
+    `;
+    forms.hydrate();
+    assert.equal((document.getElementById("i") as HTMLInputElement).value, "25");
+    assert.equal((document.getElementById("l") as HTMLInputElement).value, "edited");
+});
+
+test("hydrate restores user-selected radio after partial group replacement", () => {
+    const forms = new Forms();
+    document.body.innerHTML = `
+        <form id="f">
+            <span id="wrap"><input id="a" type="radio" name="r" value="a" checked /></span>
+            <input id="b" type="radio" name="r" value="b" />
+        </form>
+    `;
+    const a = document.getElementById("a") as HTMLInputElement;
+    const b = document.getElementById("b") as HTMLInputElement;
+    a.checked = false;
+    b.checked = true;
+    forms.dehydrate();
+
+    // Replace only radio A with server-checked markup and simulate browser unchecking B.
+    const tmpl = document.createElement("template");
+    tmpl.innerHTML = `<input id="a" type="radio" name="r" value="a" checked class="x" />`;
+    a.replaceWith(tmpl.content.firstChild!);
+    b.checked = false;
+
+    forms.hydrate();
+    assert.equal((document.getElementById("a") as HTMLInputElement).checked, false);
+    assert.equal(b.checked, true);
 });
 
 test("hydrate skips untouched external form controls and exposes isHydrating during focus restore", () => {

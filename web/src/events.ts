@@ -243,45 +243,23 @@ export class Events {
         }
 
         for (const form of document.querySelectorAll<HTMLFormElement>("form[live-change]")) {
-            if (!this.markWired(form, "live-change")) {
-                form.addEventListener(
-                    "input",
-                    (e) => {
-                        const target = e.target;
-                        if (!(
-                            target instanceof HTMLInputElement ||
-                            target instanceof HTMLTextAreaElement ||
-                            target instanceof HTMLSelectElement
-                        )) {
-                            return;
-                        }
-                        if (
-                            target.form === form ||
-                            (target.form === null && target.closest("form") === form)
-                        ) {
-                            this.dispatchChange(form, target, e);
-                        }
-                    },
-                    opts,
-                );
-            }
-            for (const ext of Array.from(form.elements)) {
+            for (const control of Array.from(form.elements)) {
                 if (
                     !(
-                        ext instanceof HTMLInputElement ||
-                        ext instanceof HTMLTextAreaElement ||
-                        ext instanceof HTMLSelectElement
+                        control instanceof HTMLInputElement ||
+                        control instanceof HTMLTextAreaElement ||
+                        control instanceof HTMLSelectElement
                     ) ||
-                    form.contains(ext) ||
-                    this.markWired(ext, "live-change-ext")
+                    this.markWired(control, "live-change")
                 ) {
                     continue;
                 }
-                ext.addEventListener(
+                control.addEventListener(
                     "input",
                     (e) => {
-                        if (ext.form === form && !form.contains(ext)) {
-                            this.dispatchChange(form, ext, e);
+                        const owner = control.form;
+                        if (owner !== null && owner.hasAttribute("live-change")) {
+                            this.dispatchChange(owner, control, e);
                         }
                     },
                     opts,

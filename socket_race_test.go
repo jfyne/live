@@ -16,8 +16,7 @@ import (
 )
 
 func TestSocketCurrentRenderRace(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	h := NewHandler()
 	h.MountHandler = func(ctx context.Context, s *Socket) (any, error) {

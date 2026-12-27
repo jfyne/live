@@ -30,8 +30,7 @@ func (e errReader) Read([]byte) (int, error) {
 }
 
 func TestEngineOptionsAndConfigError(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	store := NewMemorySocketStateStore(ctx)
 	opts := &websocket.AcceptOptions{InsecureSkipVerify: true}
@@ -91,8 +90,7 @@ func TestHandlerConfigErrorAndConcurrentRegistration(t *testing.T) {
 }
 
 func TestServeHTTPFaviconAndContentTypeAndErrorPaths(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	t.Run("favicon ignored and allowed", func(t *testing.T) {
 		h := staticHandler()
@@ -213,8 +211,10 @@ func TestEngineBroadcastAndSelfAndShutdown(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	var got atomic.Int32
+	var rendered atomic.Int32
 	h := NewHandler()
 	h.RenderHandler = func(context.Context, *RenderContext) (io.Reader, error) {
+		rendered.Add(1)
 		return strings.NewReader("<html><body>ok</body></html>"), nil
 	}
 	h.HandleSelf("ping", func(_ context.Context, _ *Socket, d any) (any, error) {
@@ -240,6 +240,10 @@ func TestEngineBroadcastAndSelfAndShutdown(t *testing.T) {
 	e.BroadcastLimiter = nil
 	if err := s1.Broadcast("ping", "world"); err != nil {
 		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for (got.Load() < 4 || rendered.Load() < 4) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
 	}
 	if got.Load() != 4 {
 		t.Errorf("self handler called %d times, want 4", got.Load())
@@ -273,8 +277,7 @@ func TestEngineBroadcastAndSelfAndShutdown(t *testing.T) {
 }
 
 func TestDeleteSocketChecksPointerIdentity(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	var unmounted atomic.Int32
 	h := staticHandler()
@@ -317,8 +320,7 @@ func TestDeleteSocketChecksPointerIdentity(t *testing.T) {
 }
 
 func TestCallEventSelfParamsErrorPaths(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	h := staticHandler()
 	h.HandleEvent("boom", func(context.Context, *Socket, Params) (any, error) {
@@ -369,8 +371,7 @@ func TestServeWSLifecycleAndErrors(t *testing.T) {
 			{"existing opts", &websocket.AcceptOptions{CompressionMode: websocket.CompressionContextTakeover}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				ctx, cancel := context.WithCancel(context.Background())
-				defer cancel()
+				ctx := t.Context()
 				e := NewHttpHandler(ctx, staticHandler(), WithWebsocketAcceptOptions(tc.opts))
 				srv := httptest.NewServer(e)
 				defer srv.Close()
@@ -487,13 +488,14 @@ func TestServeWSLifecycleAndErrors(t *testing.T) {
 	})
 
 	t.Run("wsCtx cancels on disconnect and server cancel closes with StatusGoingAway", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
+		ctx := t.Context()
 		reqCtx, reqCancel := context.WithCancel(context.Background())
+		mountEntered := make(chan struct{})
 		mountCanceled := make(chan struct{})
 		h := staticHandler()
 		h.MountHandler = func(mctx context.Context, s *Socket) (any, error) {
 			if s.Connected() {
+				close(mountEntered)
 				go func() {
 					<-mctx.Done()
 					close(mountCanceled)
@@ -514,6 +516,11 @@ func TestServeWSLifecycleAndErrors(t *testing.T) {
 		defer conn.CloseNow()
 		if ev := readEvent(t, conn); ev.T != EventConnect {
 			t.Fatalf("first event = %q, want connect", ev.T)
+		}
+		select {
+		case <-mountEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("mount handler did not run before cancel")
 		}
 
 		// Cancel request context; server should send StatusGoingAway.
@@ -560,8 +567,7 @@ func TestServeWSLifecycleAndErrors(t *testing.T) {
 }
 
 func TestRenderSocketTemplateJavascriptAndWriteTimeout(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	// WithTemplateRenderer happy & error path.
 	tmpl := template.Must(template.New("view").Parse(`<html><body>{{.Assigns.Name}}</body></html>`))

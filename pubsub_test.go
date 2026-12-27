@@ -111,8 +111,7 @@ func TestPubSubLocalTransportAndReentrantSubscribe(t *testing.T) {
 }
 
 func TestPubSubFailingTransportDoesNotFatal(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	ft := &failingTransport{
 		listenErr:  errors.New("listen failed"),

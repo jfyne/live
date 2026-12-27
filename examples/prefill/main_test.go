@@ -40,8 +40,7 @@ func TestValidateName(t *testing.T) {
 }
 
 func TestPrefillGetValidateAndSave(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	mux, err := newMux(ctx)
 	if err != nil {

@@ -2,6 +2,7 @@ package live
 
 import (
 	"encoding/json"
+	"slices"
 )
 
 // EventConfig configures an event.
@@ -28,10 +29,41 @@ const (
 // Event messages that are sent and received by the
 // socket.
 type Event struct {
-	T        string          `json:"t"`
-	ID       int             `json:"i,omitempty"`
-	Data     json.RawMessage `json:"d,omitempty"`
-	SelfData any             `json:"s,omitempty"`
+	T           string          `json:"t"`
+	ID          int             `json:"i,omitempty"`
+	Data        json.RawMessage `json:"d,omitempty"`
+	SelfData    any             `json:"s,omitempty"`
+	rawSelfData json.RawMessage
+}
+
+// UnmarshalJSON keeps standard json.Unmarshal decoding for SelfData (so classic
+// handlers continue to see float64 for JSON numbers, even if the caller used
+// json.Decoder.UseNumber) while preserving the raw JSON bytes for typed payload
+// decoders. Because Event implements json.Unmarshaler, wrapper structs should
+// hold Event as a named field rather than embedding it.
+func (e *Event) UnmarshalJSON(b []byte) error {
+	type wireEvent struct {
+		T        string          `json:"t"`
+		ID       int             `json:"i,omitempty"`
+		Data     json.RawMessage `json:"d,omitempty"`
+		SelfData json.RawMessage `json:"s,omitempty"`
+	}
+	var w wireEvent
+	if err := json.Unmarshal(b, &w); err != nil {
+		return err
+	}
+	e.T = w.T
+	e.ID = w.ID
+	e.Data = w.Data
+	e.SelfData = nil
+	e.rawSelfData = nil
+	if len(w.SelfData) > 0 {
+		e.rawSelfData = slices.Clone(w.SelfData)
+		if err := json.Unmarshal(w.SelfData, &e.SelfData); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Params extract params from inbound message.

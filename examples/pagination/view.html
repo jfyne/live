@@ -6,23 +6,23 @@
     }
 </style>
 <div class="list">
-    <p>Showing page {{.Assigns.Page}}</p>
-    {{range .Assigns.Items}}
+    <p>Showing page {{.State.Page}}</p>
+    {{range .State.Items}}
         <div>{{.}}</div>
     {{end}}
 </div>
 <div class="controls">
-    {{if .Assigns.HasPrev}}
+    {{if .State.HasPrev}}
     <div>
-        <a live-patch href="?page={{.Assigns.PrevPage}}">Previous page via client patch</a>
+        <a live-patch href="?page={{.State.PrevPage}}">Previous page via client patch</a>
     </div>
     {{end}}
-    {{if .Assigns.HasNext}}
+    {{if .State.HasNext}}
     <div>
-        <a live-patch href="?page={{.Assigns.NextPage}}">Next page via client patch</a>
+        <a live-patch href="?page={{.State.NextPage}}">Next page via client patch</a>
     </div>
     <div>
-        <button live-click="next-page" live-value-page="{{.Assigns.NextPage}}">Next page via serverside patch</button>
+        <button live-click="next-page" live-value-page="{{.State.NextPage}}">Next page via serverside patch</button>
     </div>
     {{end}}
 </div>

@@ -1,31 +1,88 @@
-on: [pull_request, push]
 name: Test
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/master' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
 jobs:
-  test:
+  go:
+    name: Go ${{ matrix.go-version }} (${{ matrix.os }})
     strategy:
+      fail-fast: false
       matrix:
-        go-version: [1.24.x, 1.25.x]
-        node-version: [22.x, 24.x]
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        go-version: ['1.25.x', '1.26.x', '1.27.x']
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - name: Install Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: ${{ matrix.go-version }}
-      - name: Install Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@v4
-        with:
-          node-version: ${{ matrix.node-version }}
       - name: Checkout code
         uses: actions/checkout@v6
-      - run: npm install
+      - name: Install Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: ${{ matrix.go-version }}
+          cache-dependency-path: |
+            go.sum
+            examples/go.sum
+      - name: Check formatting
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Files not formatted with gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+      - name: Vet root
+        run: go vet ./...
+      - name: Test root
+        run: go test -race ./...
+      - name: Sync examples module
+        working-directory: ./examples
+        run: go mod tidy
+      - name: Vet examples
+        working-directory: ./examples
+        run: go vet ./...
+      - name: Build examples
+        working-directory: ./examples
+        run: go build ./...
+      - name: Test examples
+        working-directory: ./examples
+        run: go test -race ./...
+
+  web:
+    name: Web Node ${{ matrix.node-version }} (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ['22.x', '24.x']
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
         working-directory: ./web
-      - run: npm run build --if-present
-        working-directory: ./web
-      - run: npm test
-        working-directory: ./web
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+      - name: Install Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: 'npm'
+          cache-dependency-path: web/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Build
+        run: npm run build
+      - name: Test
+        run: npm test
         env:
           CI: true
-      - name: Test go
-        run: go test -race ./...

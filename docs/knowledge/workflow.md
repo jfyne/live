@@ -32,6 +32,6 @@ Example: `feat: support configuring the max message size`
 
 - [ ] All Go tests pass with race detection
 - [ ] All TypeScript/Jest tests pass
-- [ ] CI passes on all platforms (Linux, macOS, Windows)
+- [ ] CI passes on all platforms (Linux, Windows)
 - [ ] CI passes on all supported Node versions
 - [ ] No new linting errors

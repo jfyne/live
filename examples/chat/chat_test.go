@@ -18,11 +18,12 @@ import (
 
 var socketIDPattern = regexp.MustCompile(`<body[^>]* live-socket-id="([^"]+)"`)
 
-func TestNewMessage(t *testing.T) {
+func TestDecodeMessagePayload(t *testing.T) {
 	tests := []struct {
-		name string
-		in   any
-		want Message
+		name    string
+		in      any
+		want    Message
+		wantErr bool
 	}{
 		{
 			name: "struct",
@@ -40,20 +41,30 @@ func TestNewMessage(t *testing.T) {
 			want: Message{ID: "3"},
 		},
 		{
-			name: "wrong value types in map",
-			in:   map[string]any{"ID": 123, "User": true, "Msg": []string{"x"}},
-			want: Message{},
+			name:    "wrong value types in map",
+			in:      map[string]any{"ID": 123, "User": true, "Msg": []string{"x"}},
+			wantErr: true,
 		},
 		{
-			name: "unknown type",
-			in:   42,
-			want: Message{},
+			name:    "unknown type",
+			in:      42,
+			wantErr: true,
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := NewMessage(tc.in); got != tc.want {
-				t.Errorf("NewMessage(%#v) = %#v, want %#v", tc.in, got, tc.want)
+			got, err := live.DecodePayload[Message](tc.in)
+			if tc.wantErr {
+				if err == nil {
+					t.Errorf("DecodePayload(%#v) = %#v, want error", tc.in, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("DecodePayload(%#v) unexpected error: %v", tc.in, err)
+			}
+			if got != tc.want {
+				t.Errorf("DecodePayload(%#v) = %#v, want %#v", tc.in, got, tc.want)
 			}
 		})
 	}
@@ -105,8 +116,7 @@ func readChatEvent(t *testing.T, conn *websocket.Conn) live.Event {
 }
 
 func TestChatBroadcastToSenderAndPeer(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	h, err := NewHandler()
 	if err != nil {

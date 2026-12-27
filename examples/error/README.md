@@ -6,7 +6,7 @@ Demonstrates both client-facing event errors and HTTP-level `h.ErrorHandler` cus
 
 - Returning an error from an event handler (`live-click="problem"` with `live-value-msg`), causing Live to push an `"err"` event to the client
 - Handling the `"err"` event in a `live-hook="err"` hook via `this.handleEvent("err", ...)`
-- Customizing `h.ErrorHandler` with a nil check on `live.Writer(ctx)` and responding with `http.Error` (uncomment the `MountHandler` block in `main.go` to trigger an HTTP 400 on initial load)
+- Typed `live.NewView[struct{}]` with `live.WithViewError` (and a nil check on `live.Writer(ctx)`) responding with `http.Error` (uncomment the `WithViewMount` block in `main.go` to trigger an HTTP 400 on initial load)
 
 ## Run
 

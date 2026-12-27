@@ -6,7 +6,7 @@ Demonstrates importing the `@jfyne/live` npm package, integrating with Alpine.js
 
 - Custom client initialization via `new Live(hooks, dom)` with `DOM.onBeforeElUpdated` calling `window.Alpine.clone(from.__x, to)`
 - Passing hooks directly to `Live` (`example-hook`)
-- Live autocomplete form events (`live-change="suggest"`, `live-submit="submit"`, `live-click="selected"`, `live-value-id`)
+- Typed `live.NewView[Autocomplete]` handling live autocomplete form events (`live-change="suggest"`, `live-submit="submit"`, `live-click="selected"`, `live-value-id`)
 
 ## Setup and run
 

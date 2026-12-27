@@ -13,14 +13,20 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/coder/websocket"
 	"golang.org/x/net/html"
 	"golang.org/x/time/rate"
 )
+
+// disconnectDrainTimeout bounds how long _serveWS waits for already-received
+// client events to finish after the websocket read loop terminates.
+var disconnectDrainTimeout = 5 * time.Second
 
 // EngineConfig applies configuration to an engine.
 type EngineConfig func(e *Engine) error
@@ -190,7 +196,9 @@ func NewHttpHandler(ctx context.Context, h *Handler, configs ...EngineConfig) *E
 	return e
 }
 
-// Broadcast send a message to all sockets connected to this engine.
+// Broadcast asynchronously enqueues a message to all sockets connected to this
+// engine. Handlers across sockets run concurrently and receive the same data
+// value, so payloads must be treated as read-only.
 func (e *Engine) Broadcast(event string, data any) error {
 	ev := Event{T: event, SelfData: data}
 	ctx := context.Background()
@@ -215,8 +223,55 @@ func (e *Engine) self(ctx context.Context, sock *Socket, msg Event) {
 		}
 		select {
 		case sockets := <-op.resp:
+			makeTask := func(s *Socket) func(context.Context) {
+				return func(aCtx context.Context) {
+					if err := e.hasSocket(s); err != nil {
+						return
+					}
+					e.handleEmittedEvent(aCtx, s, msg)
+				}
+			}
+			var full []*Socket
 			for _, socket := range sockets {
-				e.handleEmittedEvent(ctx, socket, msg)
+				s := socket
+				task := makeTask(s)
+				if !s.useActor.Load() {
+					task(context.Background())
+					continue
+				}
+				if s.mailbox.tryEnqueue(task) == enqueueFull {
+					full = append(full, s)
+				}
+			}
+			if len(full) == 0 {
+				return
+			}
+			if inAnyActor() {
+				for _, s := range full {
+					s.enqueueOrOverflow(makeTask(s))
+				}
+				return
+			}
+			deadline := time.Now().Add(broadcastEnqueueTimeout)
+			for _, s := range full {
+				task := makeTask(s)
+				remaining := time.Until(deadline)
+				if remaining <= 0 {
+					s.enqueueOrOverflow(task)
+					continue
+				}
+				s.actorMu.Lock()
+				actorCtx := s.actorCtx
+				s.actorMu.Unlock()
+				var actorDone <-chan struct{}
+				if actorCtx != nil {
+					actorDone = actorCtx.Done()
+				}
+				res, err := s.mailbox.enqueueWait(ctx, s.done, actorDone, remaining, task)
+				if res == enqueueOK || res == enqueueClosed || err != nil {
+					continue
+				}
+				s.enqueueOrOverflow(task)
 			}
 		case <-e.done:
 			return
@@ -271,7 +326,7 @@ func (e *Engine) addSocket(sock *Socket, unique bool) bool {
 // before the server noticed it was gone.
 //
 // It also returns the HTML of the page the client is showing, if that is known.
-func (e *Engine) connectSocket(ctx context.Context, r *http.Request, c *websocket.Conn) (*Socket, []byte) {
+func (e *Engine) connectSocket(ctx context.Context, r *http.Request, c *websocket.Conn, mountTask func(*Socket, context.Context)) (*Socket, []byte) {
 	// Clients that send their ID in the URL are also the ones that can sync.
 	_, canSync := ctx.Value(socketIDKey).(SocketID)
 
@@ -279,11 +334,17 @@ func (e *Engine) connectSocket(ctx context.Context, r *http.Request, c *websocke
 		sock := newSocket(e, id)
 		sock.assignWS(c)
 		sock.canSync = canSync
+		sock.useActor.Store(true)
+		if mountTask != nil {
+			sock.pendingMount.Store(true)
+			sock.mailbox.tryEnqueue(func(aCtx context.Context) {
+				mountTask(sock, aCtx)
+			})
+		}
 		sock.renderMu.Lock()
 		if e.addSocket(sock, true) {
 			page := sock.restoreRender()
 			sock.renderMu.Unlock()
-			go sock.operate(ctx)
 			return sock, page
 		}
 		sock.renderMu.Unlock()
@@ -291,8 +352,14 @@ func (e *Engine) connectSocket(ctx context.Context, r *http.Request, c *websocke
 	sock := newSocket(e, SocketID(NewID()))
 	sock.assignWS(c)
 	sock.canSync = canSync
+	sock.useActor.Store(true)
+	if mountTask != nil {
+		sock.pendingMount.Store(true)
+		sock.mailbox.tryEnqueue(func(aCtx context.Context) {
+			mountTask(sock, aCtx)
+		})
+	}
 	e.AddSocket(sock)
-	go sock.operate(ctx)
 	return sock, nil
 }
 
@@ -318,7 +385,12 @@ func (e *Engine) GetSocket(ID SocketID) (*Socket, error) {
 	}
 }
 
-// DeleteSocket remove a socket from the engine.
+// DeleteSocket removes a socket from the engine.
+//
+// When called outside the socket's own actor goroutine, DeleteSocket cancels
+// the actor context and waits for any currently running handler to return
+// before running unmount hooks and releasing the socket ID. Callers must not
+// hold a lock that a running handler needs.
 func (e *Engine) DeleteSocket(sock *Socket) {
 	removed := e.deleteSocket(sock, false)
 	if removed {
@@ -327,10 +399,11 @@ func (e *Engine) DeleteSocket(sock *Socket) {
 		defer e.deleteSocket(sock, true)
 	}
 	defer sock.deleteState(removed)
-	if e.Handler != nil && e.Handler.UnmountHandler != nil {
-		if err := e.Handler.UnmountHandler(sock); err != nil {
-			slog.Error("socket unmount error", "err", err)
-		}
+	sock.stopActor()
+	if e.Handler != nil && !sock.pendingMount.Load() {
+		sock.runWithUnmountOwner(func() {
+			e.Handler.runUnmount(sock)
+		})
 	}
 }
 
@@ -356,8 +429,12 @@ func (e *Engine) deleteSocket(sock *Socket, release bool) bool {
 // CallEvent route an event to the correct handler.
 func (e *Engine) CallEvent(ctx context.Context, t string, sock *Socket, msg Event) error {
 	handler, err := e.Handler.getEvent(t)
+	var fb FallbackEventHandler
 	if err != nil {
-		return err
+		fb = e.Handler.getFallbackEvent()
+		if fb == nil {
+			return err
+		}
 	}
 
 	params, err := msg.Params()
@@ -365,7 +442,12 @@ func (e *Engine) CallEvent(ctx context.Context, t string, sock *Socket, msg Even
 		return fmt.Errorf("received message and could not extract params: %w", err)
 	}
 
-	data, err := handler(ctx, sock, params)
+	var data any
+	if fb != nil {
+		data, err = fb(ctx, sock, t, params)
+	} else {
+		data, err = handler(ctx, sock, params)
+	}
 	if err != nil {
 		return err
 	}
@@ -377,11 +459,21 @@ func (e *Engine) CallEvent(ctx context.Context, t string, sock *Socket, msg Even
 // handleSelf route an event to the correct handler.
 func (e *Engine) handleSelf(ctx context.Context, t string, sock *Socket, msg Event) error {
 	handler, err := e.Handler.getSelf(t)
+	var fb FallbackSelfHandler
 	if err != nil {
-		return fmt.Errorf("no self event handler for %s: %w", t, ErrNoEventHandler)
+		fb = e.Handler.getFallbackSelf()
+		if fb == nil {
+			return fmt.Errorf("no self event handler for %s: %w", t, ErrNoEventHandler)
+		}
 	}
 
-	data, err := handler(ctx, sock, msg.SelfData)
+	ctx = contextWithRawSelfData(ctx, msg.rawSelfData)
+	var data any
+	if fb != nil {
+		data, err = fb(ctx, sock, t, msg.SelfData)
+	} else {
+		data, err = handler(ctx, sock, msg.SelfData)
+	}
 	if err != nil {
 		return fmt.Errorf("handler self event handler error [%s]: %w", t, err)
 	}
@@ -420,7 +512,7 @@ func (e *Engine) hasSocket(s *Socket) error {
 
 func isWebSocketUpgrade(r *http.Request) bool {
 	for _, val := range r.Header.Values("Upgrade") {
-		for _, tok := range strings.Split(val, ",") {
+		for tok := range strings.SplitSeq(val, ",") {
 			if strings.EqualFold(strings.TrimSpace(tok), "websocket") {
 				return true
 			}
@@ -724,8 +816,49 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 	wsCtx, wsCancel := context.WithCancel(ctx)
 	defer wsCancel()
 
+	mountErrC := make(chan error, 1)
+	mountTask := func(s *Socket, actorCtx context.Context) {
+		s.pendingMount.Store(false)
+		s.beginMount()
+		defer func() {
+			if rec := recover(); rec != nil {
+				slog.Error("socket mount panic", "socket", s.ID(), "panic", rec, "stack", string(debug.Stack()))
+				s.discardPendingGo()
+				s.setActorCloseStatus(websocket.StatusInternalError)
+				mountErrC <- fmt.Errorf("socket mount panic: %v", rec)
+				s.cancelActor()
+			}
+		}()
+		assigns, err := e.Handler.MountHandler(actorCtx, s)
+		if err != nil {
+			s.discardPendingGo()
+			mountErrC <- fmt.Errorf("socket mount error: %w", err)
+			s.cancelActor()
+			return
+		}
+		s.Assign(assigns)
+		s.flushPendingGo()
+
+		for _, ph := range e.Handler.getParamsHandlers() {
+			data, err := ph(actorCtx, s, NewParamsFromRequest(r))
+			if err != nil {
+				mountErrC <- fmt.Errorf("socket params error: %w", err)
+				s.cancelActor()
+				return
+			}
+			s.Assign(data)
+		}
+
+		if err := s.renderDirect(actorCtx); err != nil {
+			mountErrC <- fmt.Errorf("socket render error: %w", err)
+			s.cancelActor()
+			return
+		}
+		mountErrC <- nil
+	}
+
 	// Register a socket for this connection with the server.
-	sock, page := e.connectSocket(wsCtx, r, c)
+	sock, page := e.connectSocket(wsCtx, r, c, mountTask)
 	defer e.DeleteSocket(sock)
 
 	// Tell the client which socket it has, and which page its updates start
@@ -742,8 +875,18 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 		return fmt.Errorf("writing to socket error: %w", err)
 	}
 
-	// Internal errors.
-	internalErrors := make(chan error)
+	// Start the actor after EventConnect succeeds so queued mount runs first.
+	sock.startActor(wsCtx)
+
+	// Internal errors buffered so reader and processor can exit without blocking.
+	internalErrors := make(chan error, 2)
+
+	// Signaled once the websocket reader exits so already-received events drain
+	// before cancelling the socket actor.
+	readClosed := make(chan error, 1)
+
+	// Closed once the client event processor finishes draining incoming.
+	procDone := make(chan struct{})
 
 	// Event errors.
 	eventErrors := make(chan ErrorEvent)
@@ -751,78 +894,52 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 	// Closed once the handler has mounted. Events that arrive earlier wait.
 	mounted := make(chan struct{})
 
+	// Decouple websocket reading from actor execution so client disconnects are
+	// observed even if a handler blocks on the actor.
+	incoming := make(chan []byte, maxMessageBufferSize)
+	var closeIncomingOnce sync.Once
+	closeIncoming := func() {
+		closeIncomingOnce.Do(func() { close(incoming) })
+	}
+
 	// Separate context for c.Read so parent ctx cancellation lets us send a
 	// StatusGoingAway close frame instead of coder/websocket aborting the TCP
 	// connection with EOF before Close runs.
 	readCtx, readCancel := context.WithCancel(context.Background())
 	defer readCancel()
 
-	// Handle events coming from the websocket connection.
+	sendInternalErr := func(err error) bool {
+		select {
+		case internalErrors <- err:
+			return true
+		case <-wsCtx.Done():
+			return false
+		}
+	}
+	sendEventErr := func(ee ErrorEvent) bool {
+		select {
+		case eventErrors <- ee:
+			return true
+		case <-wsCtx.Done():
+			return false
+		}
+	}
+
+	// Read frames from the websocket connection without blocking on actor work.
 	go func() {
-		sendInternalErr := func(err error) bool {
-			select {
-			case internalErrors <- err:
-				return true
-			case <-wsCtx.Done():
-				return false
-			}
-		}
-		sendEventErr := func(ee ErrorEvent) bool {
-			select {
-			case eventErrors <- ee:
-				return true
-			case <-wsCtx.Done():
-				return false
-			}
-		}
+		defer closeIncoming()
 		for {
 			t, d, err := c.Read(readCtx)
 			if err != nil {
-				sendInternalErr(err)
-				return
-			}
-			select {
-			case <-mounted:
-			case <-wsCtx.Done():
+				closeIncoming()
+				readClosed <- err
 				return
 			}
 			switch t {
 			case websocket.MessageText:
-				var m Event
-				if err := json.Unmarshal(d, &m); err != nil {
-					sendInternalErr(err)
-					return
-				}
-				switch m.T {
-				case EventParams:
-					if err := e.CallParams(wsCtx, sock, m); err != nil {
-						switch {
-						case errors.Is(err, ErrNoEventHandler):
-							slog.Error("event params error", "event", m, "err", err)
-						default:
-							if !sendEventErr(ErrorEvent{Source: m, Err: err.Error()}) {
-								return
-							}
-						}
-					}
-				default:
-					if err := e.CallEvent(wsCtx, m.T, sock, m); err != nil {
-						switch {
-						case errors.Is(err, ErrNoEventHandler):
-							slog.Error("event default error", "event", m, "err", err)
-						default:
-							if !sendEventErr(ErrorEvent{Source: m, Err: err.Error()}) {
-								return
-							}
-						}
-					}
-				}
-				if err := sock.Render(wsCtx); err != nil {
-					sendInternalErr(fmt.Errorf("socket handle error: %w", err))
-					return
-				}
-				if err := sock.Send(EventAck, nil, WithID(m.ID)); err != nil {
-					sendInternalErr(fmt.Errorf("socket send error: %w", err))
+				select {
+				case incoming <- d:
+				case <-wsCtx.Done():
 					return
 				}
 			case websocket.MessageBinary:
@@ -831,29 +948,148 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 		}
 	}()
 
-	// Run mount again now that the socket is connected.
-	assigns, err := e.Handler.MountHandler(wsCtx, sock)
-	if err != nil {
-		return fmt.Errorf("socket mount error: %w", err)
-	}
-	sock.Assign(assigns)
-
-	// Run params again now that the socket is connected.
-	for _, ph := range e.Handler.getParamsHandlers() {
-		data, err := ph(wsCtx, sock, NewParamsFromRequest(r))
-		if err != nil {
-			return fmt.Errorf("socket params error: %w", err)
+	// Dispatch incoming client events sequentially to the socket's actor.
+	go func() {
+		defer close(procDone)
+		select {
+		case <-mounted:
+		case <-wsCtx.Done():
+			return
 		}
-		sock.Assign(data)
-	}
+		for {
+			var d []byte
+			var ok bool
+			select {
+			case d, ok = <-incoming:
+				if !ok {
+					return
+				}
+			case <-wsCtx.Done():
+				return
+			}
+			var m Event
+			if err := json.Unmarshal(d, &m); err != nil {
+				sendInternalErr(err)
+				return
+			}
+			var evErr, renderErr error
+			doErr := sock.do(wsCtx, func(actorCtx context.Context) {
+				switch m.T {
+				case EventParams:
+					evErr = e.CallParams(actorCtx, sock, m)
+				default:
+					evErr = e.CallEvent(actorCtx, m.T, sock, m)
+				}
+				renderErr = sock.renderDirect(actorCtx)
+			})
+			if doErr != nil {
+				if !errors.Is(doErr, context.Canceled) {
+					sendInternalErr(fmt.Errorf("socket handle error: %w", doErr))
+				}
+				return
+			}
+			if evErr != nil {
+				switch {
+				case errors.Is(evErr, ErrNoEventHandler):
+					if m.T == EventParams {
+						slog.Error("event params error", "event", m, "err", evErr)
+					} else {
+						slog.Error("event default error", "event", m, "err", evErr)
+					}
+				default:
+					if !sendEventErr(ErrorEvent{Source: m, Err: evErr.Error()}) {
+						return
+					}
+				}
+			}
+			if renderErr != nil {
+				sendInternalErr(fmt.Errorf("socket handle error: %w", renderErr))
+				return
+			}
+			if err := sock.Send(EventAck, nil, WithID(m.ID)); err != nil {
+				sendInternalErr(fmt.Errorf("socket send error: %w", err))
+				return
+			}
+		}
+	}()
 
-	// Run render now that we are connected for the first time and we have just
-	// mounted again. This will send any changes since the page was served, or
-	// the whole page if this is a reconnect.
-	if err := sock.Render(wsCtx); err != nil {
-		return fmt.Errorf("socket render error: %w", err)
+	// Wait for the initial mount, params, and render on the socket's actor.
+	select {
+	case err := <-mountErrC:
+		if err != nil {
+			c.Close(websocket.StatusInternalError, "")
+			return err
+		}
+	case <-sock.done:
+		select {
+		case err := <-mountErrC:
+			if err != nil {
+				c.Close(websocket.StatusInternalError, "")
+				return err
+			}
+		default:
+		}
+		c.Close(sock.closeStatus(), "")
+		return nil
+	case <-wsCtx.Done():
+		c.Close(websocket.StatusGoingAway, "")
+		return nil
 	}
 	close(mounted)
+
+	drainOnDisconnect := func(retErr error) error {
+		if ctx.Err() != nil {
+			c.Close(websocket.StatusGoingAway, "")
+			return nil
+		}
+		timer := time.NewTimer(disconnectDrainTimeout)
+		defer timer.Stop()
+		for {
+			select {
+			case <-procDone:
+				if ctx.Err() != nil {
+					c.Close(websocket.StatusGoingAway, "")
+					return nil
+				}
+				return retErr
+			default:
+			}
+			select {
+			case <-procDone:
+				if ctx.Err() != nil {
+					c.Close(websocket.StatusGoingAway, "")
+					return nil
+				}
+				return retErr
+			case <-sock.msgs:
+				sock.backlog.refill(sock.msgs)
+			case <-eventErrors:
+			case err := <-internalErrors:
+				if err != nil {
+					if errors.Is(err, ErrNoSocket) {
+						c.Close(sock.closeStatus(), "")
+						return nil
+					}
+					return err
+				}
+			case <-sock.done:
+				if ctx.Err() != nil {
+					c.Close(websocket.StatusGoingAway, "")
+					return nil
+				}
+				if code := sock.closeStatus(); code != websocket.StatusGoingAway {
+					c.Close(code, "")
+					return nil
+				}
+				return retErr
+			case <-ctx.Done():
+				c.Close(websocket.StatusGoingAway, "")
+				return nil
+			case <-timer.C:
+				return retErr
+			}
+		}
+	}
 
 	// Send events to the websocket connection.
 	for {
@@ -861,7 +1097,7 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 		case msg := <-sock.msgs:
 			sock.backlog.refill(sock.msgs)
 			if err := writeTimeout(ctx, time.Second*5, c, msg); err != nil {
-				return fmt.Errorf("writing to socket error: %w", err)
+				return drainOnDisconnect(fmt.Errorf("writing to socket error: %w", err))
 			}
 		case ee := <-eventErrors:
 			d, err := json.Marshal(ee)
@@ -869,10 +1105,16 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 				return fmt.Errorf("writing to socket error: %w", err)
 			}
 			if err := writeTimeout(ctx, time.Second*5, c, Event{T: EventError, Data: d}); err != nil {
-				return fmt.Errorf("writing to socket error: %w", err)
+				return drainOnDisconnect(fmt.Errorf("writing to socket error: %w", err))
 			}
+		case readErr := <-readClosed:
+			return drainOnDisconnect(readErr)
 		case err := <-internalErrors:
 			if err != nil {
+				if errors.Is(err, ErrNoSocket) {
+					c.Close(sock.closeStatus(), "")
+					return nil
+				}
 				if websocket.CloseStatus(err) != -1 || errors.Is(err, context.Canceled) || errors.Is(err, io.EOF) {
 					return err
 				}
@@ -881,11 +1123,15 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 					return fmt.Errorf("writing to socket error: %w", merr)
 				}
 				if werr := writeTimeout(ctx, time.Second*5, c, Event{T: EventError, Data: d}); werr != nil {
-					return fmt.Errorf("writing to socket error: %w", werr)
+					return drainOnDisconnect(fmt.Errorf("writing to socket error: %w", werr))
 				}
 				// Something catastrophic has happened.
+				c.Close(websocket.StatusInternalError, "")
 				return fmt.Errorf("internal error: %w", err)
 			}
+		case <-sock.done:
+			c.Close(sock.closeStatus(), "")
+			return nil
 		case <-ctx.Done():
 			c.Close(websocket.StatusGoingAway, "")
 			return nil

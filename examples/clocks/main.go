@@ -16,10 +16,9 @@ import (
 
 func newMux(ctx context.Context) http.Handler {
 	h := live.NewHandler(
-		page.WithComponentMount(func(ctx context.Context, h *live.Handler, s *live.Socket) (*page.Component, error) {
-			return components.NewPage("app", h, s, "Clocks")
+		page.WithRoot(func(_ context.Context, _ *live.Socket) (page.AnyComponent, error) {
+			return components.NewPage("app", "Clocks")
 		}),
-		page.WithComponentRenderer(),
 	)
 
 	mux := http.NewServeMux()

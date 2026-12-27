@@ -40,17 +40,6 @@ type model struct {
 	Form  form
 }
 
-func modelFromSocket(s *live.Socket) model {
-	m, ok := s.Assigns().(model)
-	if !ok {
-		return model{Form: form{Errors: map[string]string{}}}
-	}
-	return model{
-		Tasks: slices.Clone(m.Tasks),
-		Form:  form{Errors: map[string]string{}},
-	}
-}
-
 func validateMessage(msg string) string {
 	n := utf8.RuneCountInString(msg)
 	if n < 10 {
@@ -68,51 +57,68 @@ func newHandler() (*live.Handler, error) {
 		return nil, err
 	}
 
-	h := live.NewHandler(live.WithTemplateRenderer(t))
-
-	h.MountHandler = func(ctx context.Context, s *live.Socket) (any, error) {
-		return modelFromSocket(s), nil
+	v, err := live.NewView[model](
+		live.WithViewTemplate[model](t),
+		live.WithViewMount(func(_ context.Context, s *live.SocketOf[model]) error {
+			if !s.HasState() {
+				s.Set(model{Form: form{Errors: map[string]string{}}})
+			}
+			return nil
+		}),
+	)
+	if err != nil {
+		return nil, err
 	}
 
 	// Validate the form.
-	h.HandleEvent(validate, func(ctx context.Context, s *live.Socket, p live.Params) (any, error) {
-		m := modelFromSocket(s)
-		if vm := validateMessage(p.String("task")); vm != "" {
-			m.Form.Errors["message"] = vm
-		}
-		return m, nil
+	v.HandleEvent(validate, func(_ context.Context, s *live.SocketOf[model], p live.Params) error {
+		vm := validateMessage(p.String("task"))
+		s.Update(func(m *model) {
+			m.Form = form{Errors: map[string]string{}}
+			if vm != "" {
+				m.Form.Errors["message"] = vm
+			}
+		})
+		return nil
 	})
 
 	// Handle form saving.
-	h.HandleEvent(save, func(ctx context.Context, s *live.Socket, p live.Params) (any, error) {
-		m := modelFromSocket(s)
+	v.HandleEvent(save, func(_ context.Context, s *live.SocketOf[model], p live.Params) error {
 		ts := p.String("task")
-		if vm := validateMessage(ts); vm != "" {
-			m.Form.Errors["message"] = vm
-			return m, nil
-		}
-		m.Tasks = append(m.Tasks, task{
-			ID:       live.NewID(),
-			Name:     ts,
-			Complete: p.Checkbox("complete"),
+		vm := validateMessage(ts)
+		complete := p.Checkbox("complete")
+		s.Update(func(m *model) {
+			m.Form = form{Errors: map[string]string{}}
+			if vm != "" {
+				m.Form.Errors["message"] = vm
+				return
+			}
+			m.Tasks = append(slices.Clone(m.Tasks), task{
+				ID:       live.NewID(),
+				Name:     ts,
+				Complete: complete,
+			})
 		})
-		return m, nil
+		return nil
 	})
 
 	// Handle completing tasks.
-	h.HandleEvent(done, func(ctx context.Context, s *live.Socket, p live.Params) (any, error) {
-		m := modelFromSocket(s)
+	v.HandleEvent(done, func(_ context.Context, s *live.SocketOf[model], p live.Params) error {
 		id := p.String("id")
-		for idx, item := range m.Tasks {
-			if item.ID == id {
-				m.Tasks[idx].Complete = !item.Complete
-				break
+		s.Update(func(m *model) {
+			m.Form = form{Errors: map[string]string{}}
+			m.Tasks = slices.Clone(m.Tasks)
+			for idx, item := range m.Tasks {
+				if item.ID == id {
+					m.Tasks[idx].Complete = !item.Complete
+					break
+				}
 			}
-		}
-		return m, nil
+		})
+		return nil
 	})
 
-	return h, nil
+	return v.Handler(), nil
 }
 
 func newMux(ctx context.Context) (http.Handler, error) {

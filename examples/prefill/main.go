@@ -29,18 +29,6 @@ type model struct {
 	Age        int
 }
 
-func modelFromSocket(s *live.Socket) model {
-	m, ok := s.Assigns().(model)
-	if !ok {
-		return model{
-			Name: "Test User",
-			Age:  35,
-		}
-	}
-	m.Validation = ""
-	return m
-}
-
 func validateName(name string) string {
 	n := utf8.RuneCountInString(name)
 	if n <= 5 {
@@ -58,33 +46,48 @@ func newHandler() (*live.Handler, error) {
 		return nil, err
 	}
 
-	h := live.NewHandler(live.WithTemplateRenderer(t))
-
-	h.MountHandler = func(ctx context.Context, s *live.Socket) (any, error) {
-		return modelFromSocket(s), nil
+	v, err := live.NewView[model](
+		live.WithViewTemplate[model](t),
+		live.WithViewMount(func(_ context.Context, s *live.SocketOf[model]) error {
+			if !s.HasState() {
+				s.Set(model{
+					Name: "Test User",
+					Age:  35,
+				})
+			}
+			return nil
+		}),
+	)
+	if err != nil {
+		return nil, err
 	}
 
 	// Validate the form.
-	h.HandleEvent(validate, func(ctx context.Context, s *live.Socket, p live.Params) (any, error) {
-		m := modelFromSocket(s)
-		m.Validation = validateName(p.String("name"))
-		return m, nil
+	v.HandleEvent(validate, func(_ context.Context, s *live.SocketOf[model], p live.Params) error {
+		msg := validateName(p.String("name"))
+		s.Update(func(m *model) {
+			m.Validation = msg
+		})
+		return nil
 	})
 
 	// Handle form saving.
-	h.HandleEvent(save, func(ctx context.Context, s *live.Socket, p live.Params) (any, error) {
-		m := modelFromSocket(s)
+	v.HandleEvent(save, func(_ context.Context, s *live.SocketOf[model], p live.Params) error {
 		name := p.String("name")
-		if msg := validateName(name); msg != "" {
+		msg := validateName(name)
+		age := p.Int("age")
+		s.Update(func(m *model) {
 			m.Validation = msg
-			return m, nil
-		}
-		m.Name = name
-		m.Age = p.Int("age")
-		return m, nil
+			if msg != "" {
+				return
+			}
+			m.Name = name
+			m.Age = age
+		})
+		return nil
 	})
 
-	return h, nil
+	return v.Handler(), nil
 }
 
 func newMux(ctx context.Context) (http.Handler, error) {

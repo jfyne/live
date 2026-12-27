@@ -5,7 +5,6 @@ import (
 	"embed"
 	"fmt"
 	"html/template"
-	"slices"
 
 	"github.com/jfyne/live"
 )
@@ -24,38 +23,8 @@ type Message struct {
 	Msg  string
 }
 
-func NewMessage(data any) Message {
-	// This can handle both the chat example, and the cluster example.
-	switch m := data.(type) {
-	case Message:
-		return m
-	case map[string]any:
-		id, _ := m["ID"].(string)
-		user, _ := m["User"].(string)
-		msg, _ := m["Msg"].(string)
-		return Message{
-			ID:   id,
-			User: user,
-			Msg:  msg,
-		}
-	}
-	return Message{}
-}
-
 type ChatInstance struct {
 	Messages []Message
-}
-
-func NewChatInstance(s *live.Socket) ChatInstance {
-	m, ok := s.Assigns().(ChatInstance)
-	if !ok {
-		return ChatInstance{
-			Messages: []Message{
-				{ID: live.NewID(), User: "Room", Msg: "Welcome to chat " + string(s.ID())},
-			},
-		}
-	}
-	return ChatInstance{Messages: slices.Clone(m.Messages)}
 }
 
 func NewHandler() (*live.Handler, error) {
@@ -64,19 +33,28 @@ func NewHandler() (*live.Handler, error) {
 		return nil, fmt.Errorf("parse chat templates: %w", err)
 	}
 
-	h := live.NewHandler(live.WithTemplateRenderer(t))
-
-	// Set the mount function for this handler.
-	h.MountHandler = func(ctx context.Context, s *live.Socket) (any, error) {
-		return NewChatInstance(s), nil
+	v, err := live.NewView[ChatInstance](
+		live.WithViewTemplate[ChatInstance](t),
+		live.WithViewMount(func(_ context.Context, s *live.SocketOf[ChatInstance]) error {
+			if !s.HasState() {
+				s.Set(ChatInstance{
+					Messages: []Message{
+						{ID: live.NewID(), User: "Room", Msg: "Welcome to chat " + string(s.ID())},
+					},
+				})
+			}
+			return nil
+		}),
+	)
+	if err != nil {
+		return nil, err
 	}
 
-	// Handle user sending a message.
-	h.HandleEvent(send, func(ctx context.Context, s *live.Socket, p live.Params) (any, error) {
-		m := NewChatInstance(s)
+	// Handle user sending a message. Returning nil cannot revert the broadcast update.
+	v.HandleEvent(send, func(_ context.Context, s *live.SocketOf[ChatInstance], p live.Params) error {
 		msg := p.String("message")
 		if msg == "" {
-			return m, nil
+			return nil
 		}
 		data := Message{
 			ID:   live.NewID(),
@@ -84,18 +62,19 @@ func NewHandler() (*live.Handler, error) {
 			Msg:  msg,
 		}
 		if err := s.Broadcast(newmessage, data); err != nil {
-			return m, fmt.Errorf("failed broadcasting new message: %w", err)
+			return fmt.Errorf("failed broadcasting new message: %w", err)
 		}
-		return NewChatInstance(s), nil
+		return nil
 	})
 
-	// Handle the broadcasted events.
-	h.HandleSelf(newmessage, func(ctx context.Context, s *live.Socket, data any) (any, error) {
+	// Handle the broadcasted events (both direct struct and JSON-decoded PubSub maps).
+	live.HandleSelfPayload(v, newmessage, func(_ context.Context, s *live.SocketOf[ChatInstance], msg Message) error {
 		// Here we don't append to messages as we don't want to use
 		// loads of memory. `live-update="append"` handles the appending
 		// of messages in the DOM.
-		return ChatInstance{Messages: []Message{NewMessage(data)}}, nil
+		s.Set(ChatInstance{Messages: []Message{msg}})
+		return nil
 	})
 
-	return h, nil
+	return v.Handler(), nil
 }

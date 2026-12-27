@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -401,13 +402,7 @@ func nodeEqual(oldNode *html.Node, newNode *html.Node) bool {
 	}
 	// Attribute check
 	for _, c := range newNode.Attr {
-		found := false
-		for _, l := range oldNode.Attr {
-			if c == l {
-				found = true
-				break
-			}
-		}
+		found := slices.Contains(oldNode.Attr, c)
 		if !found {
 			return false
 		}

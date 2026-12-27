@@ -33,12 +33,17 @@ func TestSafeFilename(t *testing.T) {
 		wantErr bool
 	}{
 		{"plain", "photo.png", "photo.png", false},
+		{"uppercase ext", "photo.PNG", "photo.png", false},
+		{"html ext replaced", "x.html", "x.png", false},
+		{"no ext", "photo", "photo.png", false},
+		{"ext only", ".html", "", true},
 		{"unix traversal", "../../evil.png", "evil.png", false},
 		{"windows traversal", `..\..\evil.png`, "evil.png", false},
 		{"dot", ".", "", true},
 		{"dotdot", "..", "", true},
 		{"empty", "", "", true},
 		{"slash only", "/", "", true},
+		{"backslash only", "\\", "", true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -73,8 +78,7 @@ func TestCustomError(t *testing.T) {
 }
 
 func TestUploadsEndToEnd(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	staticPath := t.TempDir()
 	mux, err := newMux(ctx, staticPath)

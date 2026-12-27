@@ -8,7 +8,7 @@ Demonstrates a todo list with live form validation, debounced input events, chec
 - `live-debounce="blur"` on the task input (validates 10–20 runes)
 - Reading checkbox state with `p.Checkbox("complete")`
 - Toggling task completion via `live-click="done"` and `live-value-id`
-- Immutable value state updates cloning the task slice
+- Typed `live.NewView[model]` with atomic `s.Update` cloning the task slice
 
 ## Run
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -31,6 +32,8 @@ func TestGetPageOfItems(t *testing.T) {
 		{"middle", 1, items[5:10]},
 		{"partial last", 2, items[10:12]},
 		{"out of bounds", 3, nil},
+		{"overflow max int", math.MaxInt, nil},
+		{"overflow huge page", 1844674407370955162, nil},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -42,9 +45,33 @@ func TestGetPageOfItems(t *testing.T) {
 	}
 }
 
+func TestListPaginationBounds(t *testing.T) {
+	tests := []struct {
+		name     string
+		l        list
+		wantNext bool
+		wantPage int
+	}{
+		{"first", list{Page: 0, TotalPages: 5}, true, 1},
+		{"last", list{Page: 4, TotalPages: 5}, false, 4},
+		{"empty", list{Page: 0, TotalPages: 0}, false, 0},
+		{"negative", list{Page: -1, TotalPages: 5}, false, 4},
+		{"max int", list{Page: math.MaxInt, TotalPages: 5}, false, 4},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.l.HasNext(); got != tc.wantNext {
+				t.Errorf("HasNext() = %v, want %v", got, tc.wantNext)
+			}
+			if got := tc.l.NextPage(); got != tc.wantPage {
+				t.Errorf("NextPage() = %d, want %d", got, tc.wantPage)
+			}
+		})
+	}
+}
+
 func TestPaginationGetAndPatchURL(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	mux, err := newMux(ctx)
 	if err != nil {

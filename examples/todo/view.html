@@ -20,8 +20,8 @@
 
 <!-- Forms require an ID so that we can track changes in them -->
 <form id="test-form" live-change="validate" live-submit="save">
-    {{ if index .Assigns.Form.Errors "message" }}
-        <div class="error">{{index .Assigns.Form.Errors "message"}}</div>
+    {{ if index .State.Form.Errors "message" }}
+        <div class="error">{{index .State.Form.Errors "message"}}</div>
     {{ end }}
     <fieldset>
         <label>
@@ -34,7 +34,7 @@
     </fieldset>
 </form>
 
-{{ range $t := .Assigns.Tasks }}
+{{ range $t := .State.Tasks }}
 <div class="task">
     <input live-click="done" live-value-id="{{$t.ID}}" type="checkbox" {{ if $t.Complete }}checked{{end}}><pre {{ if $t.Complete }}class="done"{{end}}>{{$t.Name}}</pre>
 </div>

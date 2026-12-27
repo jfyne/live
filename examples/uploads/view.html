@@ -42,7 +42,7 @@
 </form>
 
 <ul>
-    {{ range $u := .Assigns.Uploads }}
+    {{ range $u := .State.Uploads }}
     <li><img src="/static/{{$u}}" alt="{{$u}}"/></li>
     {{ end }}
 </ul>

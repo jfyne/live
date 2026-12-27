@@ -56,59 +56,52 @@ type Autocomplete struct {
 	Selected    []item
 }
 
-func autocompleteFromSocket(s *live.Socket) Autocomplete {
-	a, ok := s.Assigns().(Autocomplete)
-	if !ok {
-		return Autocomplete{}
-	}
-	return Autocomplete{
-		Suggestions: slices.Clone(a.Suggestions),
-		Selected:    slices.Clone(a.Selected),
-	}
-}
-
 func newHandler() (*live.Handler, error) {
 	t, err := template.ParseFS(templatesFS, "root.html", "view.html")
 	if err != nil {
 		return nil, fmt.Errorf("parse alpine templates: %w", err)
 	}
 
-	h := live.NewHandler(live.WithTemplateRenderer(t))
-
-	h.MountHandler = func(ctx context.Context, s *live.Socket) (any, error) {
-		return autocompleteFromSocket(s), nil
+	v, err := live.NewView[Autocomplete](live.WithViewTemplate[Autocomplete](t))
+	if err != nil {
+		return nil, err
 	}
 
-	h.HandleEvent(suggest, func(ctx context.Context, s *live.Socket, p live.Params) (any, error) {
-		a := autocompleteFromSocket(s)
-		a.Suggestions = nil
+	v.HandleEvent(suggest, func(_ context.Context, s *live.SocketOf[Autocomplete], p live.Params) error {
 		search := p.String("search")
+		var matches []item
 		for _, i := range defaultItems {
 			if i.Match(search) {
-				a.Suggestions = append(a.Suggestions, i)
+				matches = append(matches, i)
 			}
 		}
-		return a, nil
+		s.Update(func(a *Autocomplete) {
+			a.Suggestions = matches
+		})
+		return nil
 	})
 
-	h.HandleEvent(selected, func(ctx context.Context, s *live.Socket, p live.Params) (any, error) {
-		a := autocompleteFromSocket(s)
+	v.HandleEvent(selected, func(_ context.Context, s *live.SocketOf[Autocomplete], p live.Params) error {
 		id := p.String("id")
-		// Don't select the same option more than once.
-		if slices.ContainsFunc(a.Selected, func(i item) bool { return i.ID == id }) {
-			return a, nil
+		idx := slices.IndexFunc(defaultItems, func(i item) bool { return i.ID == id })
+		if idx < 0 {
+			return nil
 		}
-		if idx := slices.IndexFunc(defaultItems, func(i item) bool { return i.ID == id }); idx >= 0 {
-			a.Selected = append(a.Selected, defaultItems[idx])
-		}
-		return a, nil
+		s.Update(func(a *Autocomplete) {
+			// Don't select the same option more than once.
+			if slices.ContainsFunc(a.Selected, func(i item) bool { return i.ID == id }) {
+				return
+			}
+			a.Selected = append(slices.Clone(a.Selected), defaultItems[idx])
+		})
+		return nil
 	})
 
-	h.HandleEvent(submit, func(ctx context.Context, s *live.Socket, _ live.Params) (any, error) {
-		return autocompleteFromSocket(s), nil
+	v.HandleEvent(submit, func(_ context.Context, _ *live.SocketOf[Autocomplete], _ live.Params) error {
+		return nil
 	})
 
-	return h, nil
+	return v.Handler(), nil
 }
 
 func newMux(ctx context.Context) (http.Handler, error) {

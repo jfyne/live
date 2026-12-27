@@ -41,8 +41,7 @@ func TestUploadErrorAndContext(t *testing.T) {
 }
 
 func TestUploadProgressWrite(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	e := NewHttpHandler(ctx, staticHandler())
 	s := NewSocket(ctx, e, "u")
@@ -91,8 +90,7 @@ func TestUploadProgressWrite(t *testing.T) {
 }
 
 func TestValidateAndConsumeUploads(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	e := NewHttpHandler(ctx, staticHandler())
 	s := NewSocket(ctx, e, "v")
@@ -349,8 +347,7 @@ func TestPostUploadsEndToEnd(t *testing.T) {
 	})
 
 	t.Run("default staging dir and concurrent upload/render", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
+		ctx := t.Context()
 		e := NewHttpHandler(ctx, staticHandler())
 		sock := NewSocket(ctx, e, "default-stage")
 		sock.AllowUploads(&UploadConfig{Name: "file", MaxFiles: 1, MaxSize: 1024})
@@ -381,8 +378,7 @@ func TestPostUploadsEndToEnd(t *testing.T) {
 	})
 
 	t.Run("no files submitted skips staging dir creation", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
+		ctx := t.Context()
 		badStage := filepath.Join(t.TempDir(), "file-not-dir")
 		if err := os.WriteFile(badStage, []byte("x"), 0o600); err != nil {
 			t.Fatal(err)

@@ -15,8 +15,7 @@ import (
 )
 
 func TestSocketHelpersAndEdgeCases(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	e := NewHttpHandler(ctx, staticHandler())
 	s := NewSocket(ctx, e, "sock1")

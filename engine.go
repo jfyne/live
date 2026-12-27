@@ -216,7 +216,13 @@ func (e *Engine) self(ctx context.Context, sock *Socket, msg Event) {
 		select {
 		case sockets := <-op.resp:
 			for _, socket := range sockets {
-				e.handleEmittedEvent(ctx, socket, msg)
+				s := socket
+				s.enqueueAsync(func(aCtx context.Context) {
+					if err := e.hasSocket(s); err != nil {
+						return
+					}
+					e.handleEmittedEvent(aCtx, s, msg)
+				})
 			}
 		case <-e.done:
 			return
@@ -271,7 +277,7 @@ func (e *Engine) addSocket(sock *Socket, unique bool) bool {
 // before the server noticed it was gone.
 //
 // It also returns the HTML of the page the client is showing, if that is known.
-func (e *Engine) connectSocket(ctx context.Context, r *http.Request, c *websocket.Conn) (*Socket, []byte) {
+func (e *Engine) connectSocket(ctx context.Context, r *http.Request, c *websocket.Conn, mountTask func(*Socket, context.Context)) (*Socket, []byte) {
 	// Clients that send their ID in the URL are also the ones that can sync.
 	_, canSync := ctx.Value(socketIDKey).(SocketID)
 
@@ -279,11 +285,15 @@ func (e *Engine) connectSocket(ctx context.Context, r *http.Request, c *websocke
 		sock := newSocket(e, id)
 		sock.assignWS(c)
 		sock.canSync = canSync
+		if mountTask != nil {
+			sock.mailbox.enqueue(func(aCtx context.Context) {
+				mountTask(sock, aCtx)
+			})
+		}
 		sock.renderMu.Lock()
 		if e.addSocket(sock, true) {
 			page := sock.restoreRender()
 			sock.renderMu.Unlock()
-			go sock.operate(ctx)
 			return sock, page
 		}
 		sock.renderMu.Unlock()
@@ -291,8 +301,12 @@ func (e *Engine) connectSocket(ctx context.Context, r *http.Request, c *websocke
 	sock := newSocket(e, SocketID(NewID()))
 	sock.assignWS(c)
 	sock.canSync = canSync
+	if mountTask != nil {
+		sock.mailbox.enqueue(func(aCtx context.Context) {
+			mountTask(sock, aCtx)
+		})
+	}
 	e.AddSocket(sock)
-	go sock.operate(ctx)
 	return sock, nil
 }
 
@@ -327,10 +341,9 @@ func (e *Engine) DeleteSocket(sock *Socket) {
 		defer e.deleteSocket(sock, true)
 	}
 	defer sock.deleteState(removed)
-	if e.Handler != nil && e.Handler.UnmountHandler != nil {
-		if err := e.Handler.UnmountHandler(sock); err != nil {
-			slog.Error("socket unmount error", "err", err)
-		}
+	sock.stopActor()
+	if e.Handler != nil {
+		e.Handler.runUnmount(sock)
 	}
 }
 
@@ -356,8 +369,12 @@ func (e *Engine) deleteSocket(sock *Socket, release bool) bool {
 // CallEvent route an event to the correct handler.
 func (e *Engine) CallEvent(ctx context.Context, t string, sock *Socket, msg Event) error {
 	handler, err := e.Handler.getEvent(t)
+	var fb FallbackEventHandler
 	if err != nil {
-		return err
+		fb = e.Handler.getFallbackEvent()
+		if fb == nil {
+			return err
+		}
 	}
 
 	params, err := msg.Params()
@@ -365,7 +382,12 @@ func (e *Engine) CallEvent(ctx context.Context, t string, sock *Socket, msg Even
 		return fmt.Errorf("received message and could not extract params: %w", err)
 	}
 
-	data, err := handler(ctx, sock, params)
+	var data any
+	if fb != nil {
+		data, err = fb(ctx, sock, t, params)
+	} else {
+		data, err = handler(ctx, sock, params)
+	}
 	if err != nil {
 		return err
 	}
@@ -377,11 +399,20 @@ func (e *Engine) CallEvent(ctx context.Context, t string, sock *Socket, msg Even
 // handleSelf route an event to the correct handler.
 func (e *Engine) handleSelf(ctx context.Context, t string, sock *Socket, msg Event) error {
 	handler, err := e.Handler.getSelf(t)
+	var fb FallbackSelfHandler
 	if err != nil {
-		return fmt.Errorf("no self event handler for %s: %w", t, ErrNoEventHandler)
+		fb = e.Handler.getFallbackSelf()
+		if fb == nil {
+			return fmt.Errorf("no self event handler for %s: %w", t, ErrNoEventHandler)
+		}
 	}
 
-	data, err := handler(ctx, sock, msg.SelfData)
+	var data any
+	if fb != nil {
+		data, err = fb(ctx, sock, t, msg.SelfData)
+	} else {
+		data, err = handler(ctx, sock, msg.SelfData)
+	}
 	if err != nil {
 		return fmt.Errorf("handler self event handler error [%s]: %w", t, err)
 	}
@@ -420,7 +451,7 @@ func (e *Engine) hasSocket(s *Socket) error {
 
 func isWebSocketUpgrade(r *http.Request) bool {
 	for _, val := range r.Header.Values("Upgrade") {
-		for _, tok := range strings.Split(val, ",") {
+		for tok := range strings.SplitSeq(val, ",") {
 			if strings.EqualFold(strings.TrimSpace(tok), "websocket") {
 				return true
 			}
@@ -724,8 +755,40 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 	wsCtx, wsCancel := context.WithCancel(ctx)
 	defer wsCancel()
 
+	mountErrC := make(chan error, 1)
+	mountTask := func(s *Socket, actorCtx context.Context) {
+		s.mounting = true
+		assigns, err := e.Handler.MountHandler(actorCtx, s)
+		s.mounting = false
+		if err != nil {
+			s.discardPendingGo()
+			s.cancelActor()
+			mountErrC <- fmt.Errorf("socket mount error: %w", err)
+			return
+		}
+		s.Assign(assigns)
+		s.flushPendingGo()
+
+		for _, ph := range e.Handler.getParamsHandlers() {
+			data, err := ph(actorCtx, s, NewParamsFromRequest(r))
+			if err != nil {
+				s.cancelActor()
+				mountErrC <- fmt.Errorf("socket params error: %w", err)
+				return
+			}
+			s.Assign(data)
+		}
+
+		if err := s.renderDirect(actorCtx); err != nil {
+			s.cancelActor()
+			mountErrC <- fmt.Errorf("socket render error: %w", err)
+			return
+		}
+		mountErrC <- nil
+	}
+
 	// Register a socket for this connection with the server.
-	sock, page := e.connectSocket(wsCtx, r, c)
+	sock, page := e.connectSocket(wsCtx, r, c, mountTask)
 	defer e.DeleteSocket(sock)
 
 	// Tell the client which socket it has, and which page its updates start
@@ -741,6 +804,9 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 	if err := writeTimeout(ctx, time.Second*5, c, Event{T: EventConnect, Data: connected}); err != nil {
 		return fmt.Errorf("writing to socket error: %w", err)
 	}
+
+	// Start the actor after EventConnect succeeds so queued mount runs first.
+	sock.startActor(wsCtx)
 
 	// Internal errors.
 	internalErrors := make(chan error)
@@ -793,32 +859,38 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 					sendInternalErr(err)
 					return
 				}
-				switch m.T {
-				case EventParams:
-					if err := e.CallParams(wsCtx, sock, m); err != nil {
-						switch {
-						case errors.Is(err, ErrNoEventHandler):
-							slog.Error("event params error", "event", m, "err", err)
-						default:
-							if !sendEventErr(ErrorEvent{Source: m, Err: err.Error()}) {
-								return
-							}
-						}
+				var evErr, renderErr error
+				doErr := sock.do(wsCtx, func(actorCtx context.Context) {
+					switch m.T {
+					case EventParams:
+						evErr = e.CallParams(actorCtx, sock, m)
+					default:
+						evErr = e.CallEvent(actorCtx, m.T, sock, m)
 					}
-				default:
-					if err := e.CallEvent(wsCtx, m.T, sock, m); err != nil {
-						switch {
-						case errors.Is(err, ErrNoEventHandler):
-							slog.Error("event default error", "event", m, "err", err)
-						default:
-							if !sendEventErr(ErrorEvent{Source: m, Err: err.Error()}) {
-								return
-							}
+					renderErr = sock.renderDirect(actorCtx)
+				})
+				if doErr != nil {
+					if !errors.Is(doErr, context.Canceled) && !errors.Is(doErr, ErrNoSocket) {
+						sendInternalErr(fmt.Errorf("socket handle error: %w", doErr))
+					}
+					return
+				}
+				if evErr != nil {
+					switch {
+					case errors.Is(evErr, ErrNoEventHandler):
+						if m.T == EventParams {
+							slog.Error("event params error", "event", m, "err", evErr)
+						} else {
+							slog.Error("event default error", "event", m, "err", evErr)
+						}
+					default:
+						if !sendEventErr(ErrorEvent{Source: m, Err: evErr.Error()}) {
+							return
 						}
 					}
 				}
-				if err := sock.Render(wsCtx); err != nil {
-					sendInternalErr(fmt.Errorf("socket handle error: %w", err))
+				if renderErr != nil {
+					sendInternalErr(fmt.Errorf("socket handle error: %w", renderErr))
 					return
 				}
 				if err := sock.Send(EventAck, nil, WithID(m.ID)); err != nil {
@@ -831,27 +903,15 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 		}
 	}()
 
-	// Run mount again now that the socket is connected.
-	assigns, err := e.Handler.MountHandler(wsCtx, sock)
-	if err != nil {
-		return fmt.Errorf("socket mount error: %w", err)
-	}
-	sock.Assign(assigns)
-
-	// Run params again now that the socket is connected.
-	for _, ph := range e.Handler.getParamsHandlers() {
-		data, err := ph(wsCtx, sock, NewParamsFromRequest(r))
+	// Wait for the initial mount, params, and render on the socket's actor.
+	select {
+	case err := <-mountErrC:
 		if err != nil {
-			return fmt.Errorf("socket params error: %w", err)
+			return err
 		}
-		sock.Assign(data)
-	}
-
-	// Run render now that we are connected for the first time and we have just
-	// mounted again. This will send any changes since the page was served, or
-	// the whole page if this is a reconnect.
-	if err := sock.Render(wsCtx); err != nil {
-		return fmt.Errorf("socket render error: %w", err)
+	case <-wsCtx.Done():
+		c.Close(websocket.StatusGoingAway, "")
+		return nil
 	}
 	close(mounted)
 

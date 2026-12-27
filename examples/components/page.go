@@ -6,6 +6,7 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"time"
 
 	g "github.com/maragudk/gomponents"
 	c "github.com/maragudk/gomponents/components"
@@ -16,93 +17,32 @@ import (
 )
 
 const (
-	validateTZ = "validate-tz"
-	addTime    = "add-time"
+	validateTZ  = "validate-tz"
+	addTime     = "add-time"
+	removeClock = "remove-clock"
 )
 
-// PageState the state we are tracking for our page.
+// PageState holds the state tracked for the world clocks page.
 type PageState struct {
 	Title           string
 	ValidationError string
-	Clocks          []*page.Component
+	Clocks          []*page.Component[ClockState]
+	nextID          int
 }
 
-// newPageState create a new page state.
-func newPageState(title string) *PageState {
-	return &PageState{
-		Title:  title,
-		Clocks: []*page.Component{},
+func validateTimezone(raw string) (string, string) {
+	tz := strings.TrimSpace(raw)
+	if tz == "" {
+		return "", "Timezone is required"
 	}
-}
-
-// pageRegister register the pages events.
-func pageRegister(c *page.Component) error {
-	// Handler for the timezone entry validation.
-	c.HandleEvent(validateTZ, func(_ context.Context, p live.Params) (any, error) {
-		state, ok := c.State.(*PageState)
-		if !ok {
-			return nil, fmt.Errorf("unexpected page state: %T", c.State)
-		}
-		next := &PageState{
-			Title:  state.Title,
-			Clocks: slices.Clone(state.Clocks),
-		}
-
-		tz := strings.TrimSpace(p.String("tz"))
-		if _, err := NewClockState(tz); err != nil {
-			next.ValidationError = fmt.Sprintf("Timezone %s does not exist", tz)
-			return next, nil
-		}
-		return next, nil
-	})
-
-	// Handler for adding a timezone.
-	c.HandleEvent(addTime, func(ctx context.Context, p live.Params) (any, error) {
-		state, ok := c.State.(*PageState)
-		if !ok {
-			return nil, fmt.Errorf("unexpected page state: %T", c.State)
-		}
-		tz := strings.TrimSpace(p.String("tz"))
-		if tz == "" {
-			return state, nil
-		}
-
-		// Use ctx so the dynamically mounted clock stops ticking when the
-		// websocket disconnects.
-		clock, err := page.Init(ctx, func() (*page.Component, error) {
-			// Each clock requires its own unique stable ID. Events for each clock can then find
-			// their own component.
-			return NewClock(fmt.Sprintf("clock-%d", len(state.Clocks)+1), c.Handler, c.Socket, tz)
-		})
-		if err != nil {
-			return state, err
-		}
-
-		next := &PageState{
-			Title:  state.Title,
-			Clocks: append(slices.Clone(state.Clocks), clock),
-		}
-		return next, nil
-	})
-
-	return nil
-}
-
-// pageMount initialise the page component.
-func pageMount(title string) page.MountHandler {
-	return func(_ context.Context, c *page.Component) error {
-		c.State = newPageState(title)
-		return nil
+	if _, err := NewClockState(tz); err != nil {
+		return "", fmt.Sprintf("Timezone %s does not exist", tz)
 	}
+	return tz, ""
 }
 
-// pageRender render the page component.
-func pageRender(w io.Writer, cmp *page.Component) error {
-	state, ok := cmp.State.(*PageState)
-	if !ok {
-		return fmt.Errorf("could not get state")
-	}
-
+func pageRender(w io.Writer, rc page.RenderContext[PageState]) error {
+	state := rc.State
 	// Here we use the gomponents library to do typed rendering.
 	// https://github.com/maragudk/gomponents
 	return c.HTML5(c.HTML5Props{
@@ -117,8 +57,8 @@ func pageRender(w io.Writer, cmp *page.Component) error {
 			h.H1(g.Text("World Clocks")),
 			h.Form(
 				h.ID("tz-form"),
-				g.Attr("live-change", cmp.Event(validateTZ)), // cmp.Event scopes the events to this component.
-				g.Attr("live-submit", cmp.Event(addTime)),
+				g.Attr("live-change", rc.Event(validateTZ)),
+				g.Attr("live-submit", rc.Event(addTime)),
 				h.Div(
 					h.P(g.Text("Try Europe/London or America/New_York")),
 					h.Input(h.Name("tz")),
@@ -127,8 +67,8 @@ func pageRender(w io.Writer, cmp *page.Component) error {
 				h.Input(h.Type("submit"), g.If(state.ValidationError != "", h.Disabled())),
 			),
 			h.Div(
-				g.Group(g.Map(state.Clocks, func(c *page.Component) g.Node {
-					return page.Render(c)
+				g.Group(g.Map(state.Clocks, func(cl *page.Component[ClockState]) g.Node {
+					return rc.Node(cl)
 				})),
 			),
 			h.Script(h.Src("/live.js")),
@@ -136,11 +76,62 @@ func pageRender(w io.Writer, cmp *page.Component) error {
 	}).Render(w)
 }
 
-// NewPage create a new page component.
-func NewPage(ID string, h *live.Handler, s *live.Socket, title string) (*page.Component, error) {
-	return page.NewComponent(ID, h, s,
-		page.WithRegister(pageRegister),
-		page.WithMount(pageMount(title)),
+// NewPage creates a new world clocks page component with 1-second ticks.
+func NewPage(id, title string) (*page.Component[PageState], error) {
+	return NewPageWithInterval(id, title, time.Second)
+}
+
+// NewPageWithInterval creates a new world clocks page component with a custom tick interval.
+func NewPageWithInterval(id, title string, tickInterval time.Duration) (*page.Component[PageState], error) {
+	return page.New[PageState](id,
+		page.WithState(PageState{
+			Title:  title,
+			Clocks: []*page.Component[ClockState]{},
+		}),
+		page.WithEvent(validateTZ, func(_ context.Context, cmp *page.Context[PageState], p live.Params) error {
+			_, msg := validateTimezone(p.String("tz"))
+			cmp.Update(func(s *PageState) {
+				s.ValidationError = msg
+			})
+			return nil
+		}),
+		page.WithEvent(addTime, func(_ context.Context, cmp *page.Context[PageState], p live.Params) error {
+			tz, msg := validateTimezone(p.String("tz"))
+			if msg != "" {
+				cmp.Update(func(s *PageState) {
+					s.ValidationError = msg
+				})
+				return nil
+			}
+			clockID := fmt.Sprintf("clock-%d", cmp.State().nextID+1)
+			clock, err := NewClockWithInterval(clockID, tz, tickInterval)
+			if err != nil {
+				cmp.Update(func(s *PageState) {
+					s.ValidationError = err.Error()
+				})
+				return nil
+			}
+			if err := cmp.Mount(clock); err != nil {
+				return err
+			}
+			cmp.Update(func(s *PageState) {
+				s.nextID++
+				s.ValidationError = ""
+				s.Clocks = append(slices.Clone(s.Clocks), clock)
+			})
+			return nil
+		}),
+		page.WithSelfPayload(removeClock, func(_ context.Context, cmp *page.Context[PageState], clockID string) error {
+			if err := cmp.UnmountID(clockID); err != nil {
+				return err
+			}
+			cmp.Update(func(s *PageState) {
+				s.Clocks = slices.DeleteFunc(slices.Clone(s.Clocks), func(cl *page.Component[ClockState]) bool {
+					return cl.ID() == clockID
+				})
+			})
+			return nil
+		}),
 		page.WithRender(pageRender),
 	)
 }

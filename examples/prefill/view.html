@@ -16,18 +16,18 @@
 <!-- Forms require an ID so that we can track changes in them -->
 <form id="test-form" live-change="validate" live-submit="save">
     <div>
-        {{ if len .Assigns.Validation }}
-        <div>{{ .Assigns.Validation }}</div>
+        {{ if len .State.Validation }}
+        <div>{{ .State.Validation }}</div>
         {{ end }}
     </div>
     <div>
         <label>
             Name
-            <input type="text" name="name" value="{{ .Assigns.Name }}">
+            <input type="text" name="name" value="{{ .State.Name }}">
         </label>
         <label>
             Age
-            <input type="number" name="age" value="{{ .Assigns.Age }}">
+            <input type="number" name="age" value="{{ .State.Age }}">
         </label>
     </div>
     <div>
@@ -36,7 +36,7 @@
 </form>
 
 <section>
-    Name: {{ .Assigns.Name }}, {{ .Assigns.Age }}
+    Name: {{ .State.Name }}, {{ .State.Age }}
 </section>
 
 {{ end }}

@@ -99,8 +99,7 @@ func TestClockGetAndTick(t *testing.T) {
 }
 
 func TestClockInvalidSelfPayload(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	h, err := newHandler(time.Hour)
 	if err != nil {

@@ -4,7 +4,7 @@ Demonstrates URL-driven zero-based pagination over 100 items (5 per page) using 
 
 ## Features demonstrated
 
-- `h.HandleParams` running on initial mount and whenever query parameters change
+- Typed `live.NewView[list]` with `v.HandleParams` running on initial mount and whenever query parameters change
 - Client-side navigation with `<a live-patch href="?page=...">`
 - Server-side navigation with `s.PatchURL(url.Values)` triggered from `live-click="next-page"` and `live-value-page`
 - Bounds-safe pagination helpers (`HasPrev`, `HasNext`, `PrevPage`, `NextPage`) and negative/out-of-range page handling

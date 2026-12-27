@@ -1,177 +1,655 @@
 package page
 
 import (
-	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"html/template"
 	"io"
+	"slices"
+	"strings"
+	"sync"
 
 	"github.com/jfyne/live"
 )
 
-// RegisterHandler the first part of the component lifecycle, this is called during component creation
-// and is used to register any events that the component handles.
-type RegisterHandler func(c *Component) error
+var (
+	// ErrInvalidComponentID is returned when a component ID is empty or contains "--".
+	ErrInvalidComponentID = errors.New("invalid component ID")
+	// ErrDuplicateComponentID is returned when mounting a component whose ID is already mounted on the page.
+	ErrDuplicateComponentID = errors.New("duplicate component ID")
+	// ErrComponentNotMounted is returned when an operation requires a mounted component.
+	ErrComponentNotMounted = errors.New("component is not mounted")
+	// ErrComponentAlreadyMounted is returned when mounting a component that is already mounted.
+	ErrComponentAlreadyMounted = errors.New("component is already mounted")
+	// ErrNoParent is returned when NotifyParent is called on the root component.
+	ErrNoParent = errors.New("component has no parent")
+)
 
-// MountHandler the components mount function called on first GET request and again when the socket connects.
-type MountHandler func(ctx context.Context, c *Component) error
+const eventSeparator = "--"
 
-// RenderHandler ths component.
-type RenderHandler func(w io.Writer, c *Component) error
-
-// EventHandler for a component, only needs the params as the event is scoped to both the socket and then component
-// itself. Returns any component state that needs updating.
-type EventHandler func(ctx context.Context, p live.Params) (any, error)
-
-// SelfHandler for a component, only needs the data as the event is scoped to both the socket and then component
-// itself. Returns any component state that needs updating.
-type SelfHandler func(ctx context.Context, data any) (any, error)
-
-// ComponentConstructor a func for creating a new component.
-type ComponentConstructor func(ctx context.Context, h *live.Handler, s *live.Socket) (*Component, error)
-
-// Component is a self contained component on the page. Components can be reused accross the application
-// or used to compose complex interfaces by splitting events handlers and render logic into
-// smaller pieces.
-//
-// Remember to use a unique ID and use the Event function which scopes the event-name
-// to trigger the event in the right component.
-type Component struct {
-	// ID identifies the component on the page. This should be something stable, so that during the mount
-	// it can be found again by the socket.
-	// When reusing the same component this ID should be unique to avoid conflicts.
-	ID string
-
-	// Handler a reference to the host handler.
-	Handler *live.Handler
-
-	// Socket a reference to the socket that this component
-	// is scoped too.
-	Socket *live.Socket
-
-	// Register the component. This should be used to setup event handling.
-	Register RegisterHandler
-
-	// Mount the component, this should be used to setup the components initial state.
-	Mount MountHandler
-
-	// Render the component, this should be used to describe how to render the component.
-	Render RenderHandler
-
-	// State the components state.
-	State any
-
-	// Any uploads.
-	Uploads live.UploadContext
+// AnyComponent lets parent components hold and render heterogeneous child components.
+type AnyComponent interface {
+	ID() string
+	mount(ctx context.Context, p *Page, parentID string, cancel context.CancelFunc) error
+	unmount() error
+	markUnmounted()
+	dispatchEvent(ctx context.Context, event string, params live.Params) error
+	dispatchSelf(ctx context.Context, event string, data any) error
+	dispatchBroadcast(ctx context.Context, topic string, data any) error
+	dispatchParams(ctx context.Context, params live.Params) error
+	hasBroadcast(topic string) bool
+	hasParams() bool
+	render(w io.Writer, rc *live.RenderContext) error
+	context() context.Context
+	cancelContext()
+	isMounted() bool
 }
 
-// NewComponent creates a new component and returns it. It does not register it or mount it.
-func NewComponent(ID string, h *live.Handler, s *live.Socket, configurations ...ComponentConfig) (*Component, error) {
-	c := &Component{
-		ID:       ID,
-		Handler:  h,
-		Socket:   s,
-		Register: defaultRegister,
-		Mount:    defaultMount,
-		Render:   defaultRender,
+// Option configures a Component[S].
+type Option[S any] func(c *Component[S]) error
+
+// Component is a typed, stateful UI widget scoped to a single socket's Page tree.
+type Component[S any] struct {
+	id string
+
+	stateMu sync.RWMutex
+	state   S
+
+	onMount        func(ctx context.Context, c *Context[S]) (S, error)
+	onUnmount      func(c *Context[S]) error
+	events         map[string]func(ctx context.Context, c *Context[S], p live.Params) error
+	selfs          map[string]func(ctx context.Context, c *Context[S], data any) error
+	broadcasts     map[string]func(ctx context.Context, c *Context[S], data any) error
+	paramsHandlers []func(ctx context.Context, c *Context[S], p live.Params) error
+	renderer       func(w io.Writer, rc RenderContext[S]) error
+
+	page      *Page
+	parentID  string
+	ctx       context.Context
+	cancel    context.CancelFunc
+	mounted   bool
+	mounting  bool
+	pendingGo []func(context.Context)
+}
+
+// New creates a new typed Component with a validated ID and options.
+func New[S any](id string, opts ...Option[S]) (*Component[S], error) {
+	if id == "" || strings.Contains(id, eventSeparator) {
+		return nil, fmt.Errorf("%w: %q (must be non-empty and not contain %q)", ErrInvalidComponentID, id, eventSeparator)
 	}
-	for _, conf := range configurations {
-		if err := conf(c); err != nil {
+	c := &Component[S]{
+		id:         id,
+		events:     map[string]func(ctx context.Context, c *Context[S], p live.Params) error{},
+		selfs:      map[string]func(ctx context.Context, c *Context[S], data any) error{},
+		broadcasts: map[string]func(ctx context.Context, c *Context[S], data any) error{},
+	}
+	for _, opt := range opts {
+		if opt == nil {
+			return nil, errors.New("component option cannot be nil")
+		}
+		if err := opt(c); err != nil {
 			return nil, err
 		}
 	}
-
 	return c, nil
 }
 
-// Init takes a constructor and then registers and mounts the component.
-func Init(ctx context.Context, construct func() (*Component, error)) (*Component, error) {
-	comp, err := construct()
-	if err != nil {
-		return nil, fmt.Errorf("could not install component on construct: %w", err)
+// ID returns the component's unique ID on its page.
+func (c *Component[S]) ID() string {
+	if c == nil {
+		return ""
 	}
-	if err := comp.Register(comp); err != nil {
-		return nil, fmt.Errorf("could not install component on register: %w", err)
-	}
-	if err := comp.Mount(ctx, comp); err != nil {
-		return nil, fmt.Errorf("could not install component on mount: %w", err)
-	}
-	return comp, nil
+	return c.id
 }
 
-// Self sends an event scoped not only to this socket, but to this specific component instance. Or any
-// components sharing the same ID.
-func (c *Component) Self(ctx context.Context, s *live.Socket, event string, data any) error {
+// Event scopes an event name to this component instance.
+func (c *Component[S]) Event(name string) string {
+	if c == nil {
+		return name
+	}
+	return c.id + eventSeparator + name
+}
+
+// State returns a snapshot of the component's current state.
+func (c *Component[S]) State() S {
+	var zero S
+	if c == nil {
+		return zero
+	}
+	c.stateMu.RLock()
+	s := c.state
+	c.stateMu.RUnlock()
+	return s
+}
+
+func (c *Component[S]) newContext() *Context[S] {
+	return &Context[S]{comp: c}
+}
+
+func (c *Component[S]) mount(ctx context.Context, p *Page, parentID string, cancel context.CancelFunc) error {
+	if c == nil {
+		return errors.New("component cannot be nil")
+	}
+	c.stateMu.Lock()
+	c.page = p
+	c.parentID = parentID
+	c.ctx = ctx
+	c.cancel = cancel
+	c.mounted = true
+	c.mounting = true
+	c.pendingGo = nil
+	c.stateMu.Unlock()
+
+	if c.onMount != nil {
+		state, err := c.onMount(ctx, c.newContext())
+		if err != nil {
+			c.stateMu.Lock()
+			c.mounting = false
+			c.pendingGo = nil
+			c.stateMu.Unlock()
+			return err
+		}
+		c.stateMu.Lock()
+		c.state = state
+		c.mounting = false
+		pending := c.pendingGo
+		c.pendingGo = nil
+		c.stateMu.Unlock()
+		launchPending(ctx, p, pending)
+		return nil
+	}
+
+	c.stateMu.Lock()
+	c.mounting = false
+	pending := c.pendingGo
+	c.pendingGo = nil
+	c.stateMu.Unlock()
+	launchPending(ctx, p, pending)
+	return nil
+}
+
+func launchPending(ctx context.Context, p *Page, pending []func(context.Context)) {
+	if len(pending) == 0 || ctx.Err() != nil || p == nil || p.socket == nil || !p.socket.Connected() {
+		return
+	}
+	for _, fn := range pending {
+		go fn(ctx)
+	}
+}
+
+func (c *Component[S]) unmount() error {
+	if c == nil || c.onUnmount == nil {
+		return nil
+	}
+	return c.onUnmount(c.newContext())
+}
+
+func (c *Component[S]) markUnmounted() {
+	if c == nil {
+		return
+	}
+	c.stateMu.Lock()
+	c.mounted = false
+	c.mounting = false
+	c.page = nil
+	c.parentID = ""
+	c.ctx = nil
+	c.cancel = nil
+	c.pendingGo = nil
+	c.stateMu.Unlock()
+}
+
+func (c *Component[S]) dispatchEvent(ctx context.Context, event string, params live.Params) error {
+	if c == nil {
+		return live.ErrNoEventHandler
+	}
+	fn, ok := c.events[event]
+	if !ok {
+		return fmt.Errorf("component %q missing event handler for %q: %w", c.id, event, live.ErrNoEventHandler)
+	}
+	return fn(ctx, c.newContext(), params)
+}
+
+func (c *Component[S]) dispatchSelf(ctx context.Context, event string, data any) error {
+	if c == nil {
+		return live.ErrNoEventHandler
+	}
+	fn, ok := c.selfs[event]
+	if !ok {
+		return fmt.Errorf("component %q missing self handler for %q: %w", c.id, event, live.ErrNoEventHandler)
+	}
+	return fn(ctx, c.newContext(), data)
+}
+
+func (c *Component[S]) dispatchBroadcast(ctx context.Context, topic string, data any) error {
+	if c == nil {
+		return live.ErrNoEventHandler
+	}
+	fn, ok := c.broadcasts[topic]
+	if !ok {
+		return fmt.Errorf("component %q missing broadcast handler for %q: %w", c.id, topic, live.ErrNoEventHandler)
+	}
+	return fn(ctx, c.newContext(), data)
+}
+
+func (c *Component[S]) dispatchParams(ctx context.Context, params live.Params) error {
+	if c == nil {
+		return nil
+	}
+	cc := c.newContext()
+	for _, fn := range slices.Clone(c.paramsHandlers) {
+		if err := fn(ctx, cc, params); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *Component[S]) hasBroadcast(topic string) bool {
+	if c == nil {
+		return false
+	}
+	_, ok := c.broadcasts[topic]
+	return ok
+}
+
+func (c *Component[S]) hasParams() bool {
+	return c != nil && len(c.paramsHandlers) > 0
+}
+
+func (c *Component[S]) render(w io.Writer, rc *live.RenderContext) error {
+	if c == nil {
+		return nil
+	}
+	if c.renderer == nil {
+		return live.ErrNoRenderer
+	}
+	var uploads live.UploadContext
+	var sock *live.Socket
+	if rc != nil {
+		uploads = rc.Uploads
+		sock = rc.Socket
+	}
+	return c.renderer(w, RenderContext[S]{
+		ID:      c.id,
+		State:   c.State(),
+		Uploads: uploads,
+		Socket:  sock,
+		rc:      rc,
+	})
+}
+
+func (c *Component[S]) context() context.Context {
+	if c == nil {
+		return nil
+	}
+	c.stateMu.RLock()
+	ctx := c.ctx
+	c.stateMu.RUnlock()
+	return ctx
+}
+
+func (c *Component[S]) cancelContext() {
+	if c == nil {
+		return
+	}
+	c.stateMu.RLock()
+	cancel := c.cancel
+	c.stateMu.RUnlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (c *Component[S]) isMounted() bool {
+	if c == nil {
+		return false
+	}
+	c.stateMu.RLock()
+	m := c.mounted
+	c.stateMu.RUnlock()
+	return m
+}
+
+// WithState sets the initial component state before Mount runs.
+func WithState[S any](initial S) Option[S] {
+	return func(c *Component[S]) error {
+		c.state = initial
+		return nil
+	}
+}
+
+// WithMount sets the mount lifecycle handler that returns the initial state S.
+func WithMount[S any](fn func(ctx context.Context, c *Context[S]) (S, error)) Option[S] {
+	return func(c *Component[S]) error {
+		if fn == nil {
+			return errors.New("mount handler cannot be nil")
+		}
+		c.onMount = fn
+		return nil
+	}
+}
+
+// WithUnmount sets the unmount lifecycle handler called when the component or
+// socket tears down.
+func WithUnmount[S any](fn func(c *Context[S]) error) Option[S] {
+	return func(c *Component[S]) error {
+		if fn == nil {
+			return errors.New("unmount handler cannot be nil")
+		}
+		c.onUnmount = fn
+		return nil
+	}
+}
+
+// WithEvent registers a component-scoped client event handler.
+func WithEvent[S any](event string, fn func(ctx context.Context, c *Context[S], p live.Params) error) Option[S] {
+	return func(c *Component[S]) error {
+		if event == "" {
+			return errors.New("event name cannot be empty")
+		}
+		if fn == nil {
+			return fmt.Errorf("event handler for %q cannot be nil", event)
+		}
+		c.events[event] = fn
+		return nil
+	}
+}
+
+// WithSelf registers a handler for component-scoped Self events as well as
+// synchronous Send, SendID, and NotifyParent calls.
+func WithSelf[S any](event string, fn func(ctx context.Context, c *Context[S], data any) error) Option[S] {
+	return func(c *Component[S]) error {
+		if event == "" {
+			return errors.New("self event name cannot be empty")
+		}
+		if fn == nil {
+			return fmt.Errorf("self handler for %q cannot be nil", event)
+		}
+		c.selfs[event] = fn
+		return nil
+	}
+}
+
+// WithSelfPayload registers a self handler that decodes payloads to P using
+// live.DecodePayload.
+func WithSelfPayload[S any, P any](event string, fn func(ctx context.Context, c *Context[S], payload P) error) Option[S] {
+	return func(c *Component[S]) error {
+		if event == "" {
+			return errors.New("self event name cannot be empty")
+		}
+		if fn == nil {
+			return fmt.Errorf("self handler for %q cannot be nil", event)
+		}
+		c.selfs[event] = func(ctx context.Context, cc *Context[S], data any) error {
+			payload, err := live.DecodePayload[P](data)
+			if err != nil {
+				return err
+			}
+			return fn(ctx, cc, payload)
+		}
+		return nil
+	}
+}
+
+// WithBroadcast subscribes the component to an unscoped broadcast topic.
+func WithBroadcast[S any](topic string, fn func(ctx context.Context, c *Context[S], data any) error) Option[S] {
+	return func(c *Component[S]) error {
+		if topic == "" {
+			return errors.New("broadcast topic cannot be empty")
+		}
+		if fn == nil {
+			return fmt.Errorf("broadcast handler for %q cannot be nil", topic)
+		}
+		c.broadcasts[topic] = fn
+		return nil
+	}
+}
+
+// WithBroadcastPayload subscribes the component to an unscoped broadcast topic
+// and decodes payloads to P using live.DecodePayload.
+func WithBroadcastPayload[S any, P any](topic string, fn func(ctx context.Context, c *Context[S], payload P) error) Option[S] {
+	return func(c *Component[S]) error {
+		if topic == "" {
+			return errors.New("broadcast topic cannot be empty")
+		}
+		if fn == nil {
+			return fmt.Errorf("broadcast handler for %q cannot be nil", topic)
+		}
+		c.broadcasts[topic] = func(ctx context.Context, cc *Context[S], data any) error {
+			payload, err := live.DecodePayload[P](data)
+			if err != nil {
+				return err
+			}
+			return fn(ctx, cc, payload)
+		}
+		return nil
+	}
+}
+
+// WithParams registers a URL parameter change handler. Runs on initial HTTP GET,
+// WebSocket connect, and subsequent live-patch updates.
+func WithParams[S any](fn func(ctx context.Context, c *Context[S], p live.Params) error) Option[S] {
+	return func(c *Component[S]) error {
+		if fn == nil {
+			return errors.New("params handler cannot be nil")
+		}
+		c.paramsHandlers = append(c.paramsHandlers, fn)
+		return nil
+	}
+}
+
+// WithRender configures a custom render function for the component.
+func WithRender[S any](fn func(w io.Writer, rc RenderContext[S]) error) Option[S] {
+	return func(c *Component[S]) error {
+		if fn == nil {
+			return errors.New("render handler cannot be nil")
+		}
+		c.renderer = fn
+		return nil
+	}
+}
+
+// WithTemplate configures the component to execute a pre-parsed html/template
+// with RenderContext[S].
+func WithTemplate[S any](t *template.Template) Option[S] {
+	return func(c *Component[S]) error {
+		if t == nil {
+			return errors.New("template cannot be nil")
+		}
+		c.renderer = templateRenderer[S](t)
+		return nil
+	}
+}
+
+// WithHTML parses layout once during component construction and renders it with
+// RenderContext[S].
+func WithHTML[S any](layout string) Option[S] {
+	return func(c *Component[S]) error {
+		t, err := template.New(c.id).Parse(layout)
+		if err != nil {
+			return fmt.Errorf("parse html template for component %q: %w", c.id, err)
+		}
+		c.renderer = templateRenderer[S](t)
+		return nil
+	}
+}
+
+func templateRenderer[S any](t *template.Template) func(io.Writer, RenderContext[S]) error {
+	return func(w io.Writer, rc RenderContext[S]) error {
+		return t.Execute(w, rc)
+	}
+}
+
+// Context provides lifecycle, state, messaging, and child-management methods to
+// component handlers.
+type Context[S any] struct {
+	comp *Component[S]
+}
+
+// ID returns the component's ID.
+func (c *Context[S]) ID() string {
+	return c.comp.ID()
+}
+
+// State returns a snapshot of the component's current state.
+func (c *Context[S]) State() S {
+	return c.comp.State()
+}
+
+// Set replaces the component's state.
+func (c *Context[S]) Set(state S) {
+	c.comp.stateMu.Lock()
+	c.comp.state = state
+	c.comp.stateMu.Unlock()
+}
+
+// Update atomically transforms the component's state under its state lock.
+func (c *Context[S]) Update(fn func(state *S)) {
+	if fn == nil {
+		return
+	}
+	c.comp.stateMu.Lock()
+	fn(&c.comp.state)
+	c.comp.stateMu.Unlock()
+}
+
+// Socket returns the socket associated with this component's page, or nil if unmounted.
+func (c *Context[S]) Socket() *live.Socket {
+	c.comp.stateMu.RLock()
+	p := c.comp.page
+	c.stateMuUnlock()
+	if p == nil {
+		return nil
+	}
+	return p.socket
+}
+
+func (c *Context[S]) stateMuUnlock() {
+	c.comp.stateMu.RUnlock()
+}
+
+// Connected reports whether the component's socket is connected over WebSocket.
+func (c *Context[S]) Connected() bool {
+	s := c.Socket()
+	return s != nil && s.Connected()
+}
+
+// Event scopes an event name to this component instance.
+func (c *Context[S]) Event(name string) string {
+	return c.comp.Event(name)
+}
+
+func (c *Context[S]) currentPage() (*Page, string, error) {
+	c.comp.stateMu.RLock()
+	p := c.comp.page
+	parentID := c.comp.parentID
+	mounted := c.comp.mounted
+	c.comp.stateMu.RUnlock()
+	if !mounted || p == nil {
+		return nil, "", ErrComponentNotMounted
+	}
+	return p, parentID, nil
+}
+
+// Mount mounts child as a descendant of this component.
+func (c *Context[S]) Mount(child AnyComponent) error {
+	p, _, err := c.currentPage()
+	if err != nil {
+		return err
+	}
+	return p.mountComponent(c.comp.id, child)
+}
+
+// Unmount recursively unmounts child and cancels its scoped context.
+func (c *Context[S]) Unmount(child AnyComponent) error {
+	if child == nil {
+		return nil
+	}
+	return c.UnmountID(child.ID())
+}
+
+// UnmountID recursively unmounts the component with id and cancels its scoped context.
+func (c *Context[S]) UnmountID(id string) error {
+	p, _, err := c.currentPage()
+	if err != nil {
+		return err
+	}
+	return p.unmountComponent(id, false)
+}
+
+// Go runs fn in a goroutine scoped to this component's lifetime. It is a no-op
+// during HTTP GET renders (!Connected()) or after unmount. When called during
+// Mount, launch is deferred until initial state is committed.
+func (c *Context[S]) Go(fn func(ctx context.Context)) {
+	if fn == nil || !c.Connected() {
+		return
+	}
+	c.comp.stateMu.Lock()
+	if !c.comp.mounted {
+		c.comp.stateMu.Unlock()
+		return
+	}
+	if c.comp.mounting {
+		c.comp.pendingGo = append(c.comp.pendingGo, fn)
+		c.comp.stateMu.Unlock()
+		return
+	}
+	compCtx := c.comp.ctx
+	c.comp.stateMu.Unlock()
+	if compCtx == nil || compCtx.Err() != nil {
+		return
+	}
+	go fn(compCtx)
+}
+
+// Self dispatches a scoped event to this component via its socket.
+func (c *Context[S]) Self(ctx context.Context, event string, data any) error {
+	s := c.Socket()
+	if s == nil {
+		return ErrComponentNotMounted
+	}
 	return s.Self(ctx, c.Event(event), data)
 }
 
-// HandleSelf handles scoped incoming events send by a components Self function.
-func (c *Component) HandleSelf(event string, handler SelfHandler) {
-	registerSelf(c.Handler, c.Socket, c.Event(event), func(ctx context.Context, s *live.Socket, d any) (any, error) {
-		state, err := handler(ctx, d)
-		if err != nil {
-			return socketAssigns(s), err
-		}
-		c.State = state
-		return socketAssigns(s), nil
-	})
-}
-
-// HandleEvent handles a component event sent from a connected socket.
-func (c *Component) HandleEvent(event string, handler EventHandler) {
-	registerEvent(c.Handler, c.Socket, c.Event(event), func(ctx context.Context, s *live.Socket, p live.Params) (any, error) {
-		state, err := handler(ctx, p)
-		if err != nil {
-			return socketAssigns(s), err
-		}
-		c.State = state
-		return socketAssigns(s), nil
-	})
-}
-
-// HandleParams handles parameter changes. Caution these handlers are not scoped to a specific component.
-func (c *Component) HandleParams(handler EventHandler) {
-	registerParams(c.Handler, c.Socket, c.ID, func(ctx context.Context, s *live.Socket, p live.Params) (any, error) {
-		state, err := handler(ctx, p)
-		if err != nil {
-			return socketAssigns(s), err
-		}
-		c.State = state
-		return socketAssigns(s), nil
-	})
-}
-
-// Event scopes an event string so that it applies to this instance of this component
-// only.
-func (c *Component) Event(event string) string {
-	return c.ID + "--" + event
-}
-
-// String renders the component to a string.
-func (c *Component) String() string {
-	var buf bytes.Buffer
-	if err := c.Render(&buf, c); err != nil {
-		return fmt.Sprintf("template rendering failed: %s", err)
+// Send synchronously delivers event and data to target's WithSelf handler within
+// the same actor turn.
+func (c *Context[S]) Send(ctx context.Context, target AnyComponent, event string, data any) error {
+	if target == nil {
+		return ErrComponentNotMounted
 	}
-	return buf.String()
+	return c.SendID(ctx, target.ID(), event, data)
 }
 
-// defaultRegister is the default register handler which does nothing.
-func defaultRegister(c *Component) error {
-	return nil
+// SendID synchronously delivers event and data to the mounted component with
+// targetID within the same actor turn.
+func (c *Context[S]) SendID(ctx context.Context, targetID, event string, data any) error {
+	p, _, err := c.currentPage()
+	if err != nil {
+		return err
+	}
+	return p.sendTo(ctx, targetID, event, data)
 }
 
-// defaultMount is the default mount handler which does nothing.
-func defaultMount(ctx context.Context, c *Component) error {
-	return nil
+// NotifyParent synchronously delivers event and data to this component's parent
+// WithSelf handler within the same actor turn.
+func (c *Context[S]) NotifyParent(ctx context.Context, event string, data any) error {
+	p, parentID, err := c.currentPage()
+	if err != nil {
+		return err
+	}
+	if parentID == "" {
+		return ErrNoParent
+	}
+	return p.sendTo(ctx, parentID, event, data)
 }
 
-// defaultRender is the default render handler which does nothing.
-func defaultRender(w io.Writer, c *Component) error {
-	_, err := w.Write([]byte(fmt.Sprintf("%+v", c.State)))
-	return err
+// Broadcast publishes an unscoped topic message to all sockets on the engine.
+func (c *Context[S]) Broadcast(topic string, data any) error {
+	s := c.Socket()
+	if s == nil {
+		return ErrComponentNotMounted
+	}
+	return s.Broadcast(topic, data)
 }
-
-var _ RegisterHandler = defaultRegister
-var _ MountHandler = defaultMount
-var _ RenderHandler = defaultRender

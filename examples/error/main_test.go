@@ -20,8 +20,7 @@ import (
 var socketIDPattern = regexp.MustCompile(`<body[^>]* live-socket-id="([^"]+)"`)
 
 func TestErrorExampleEventAndMountError(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	mux, err := newMux(ctx)
 	if err != nil {

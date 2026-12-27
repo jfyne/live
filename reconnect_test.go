@@ -270,8 +270,8 @@ func TestDeletedSocketSelfDoesNotRunOnReusedID(t *testing.T) {
 	fresh := newSocket(e, "one")
 	e.AddSocket(fresh)
 
-	if err := old.Self(ctx, "ping", nil); err != nil {
-		t.Fatal(err)
+	if err := old.Self(ctx, "ping", nil); !errors.Is(err, ErrNoSocket) {
+		t.Errorf("old.Self err = %v, want ErrNoSocket", err)
 	}
 	select {
 	case <-called:

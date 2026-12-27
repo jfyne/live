@@ -4,7 +4,7 @@ Demonstrates interactive multi-file uploads with client progress, validation err
 
 ## Features demonstrated
 
-- `s.AllowUploads` accepting up to 3 `image/png` files (max 1 MB each) under the `photos` field
+- Typed `live.NewView[model]` with `s.AllowUploads` accepting up to 3 `image/png` files (max 1 MB each) under the `photos` field
 - `live.WithMaxUploadSize` limiting total upload size to 10 MB
 - `live.ValidateUploads` on `live-change="validate"` and rendering `.Uploads` progress/error entries
 - `live.ConsumeUploads` on `live-submit="save"` with custom error formatting via template function `customError`

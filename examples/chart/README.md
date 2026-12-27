@@ -5,7 +5,7 @@ Demonstrates integrating Live with a third-party charting library (ApexCharts) u
 ## Features demonstrated
 
 - Embedding `*live.Engine` in `RandomEngine` to broadcast updates (`e.Broadcast`) every 2 seconds using a single cancelable `time.NewTicker`
-- `HandleSelf` updating state from `math/rand/v2` (`rand.Perm(9)`)
+- Typed `live.NewView[chartData]` with `live.HandleSelfPayload` updating state from `math/rand/v2` (`rand.Perm(9)`)
 - `live-update="ignore"` on `#chart` so Live does not overwrite the ApexCharts DOM
 - `live-hook="regenerate"` (`updated` hook) parsing JSON from `#chart-options` and calling `window.chart.updateOptions(...)`
 

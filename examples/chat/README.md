@@ -4,7 +4,7 @@ Demonstrates a real-time chat room. The `chat` package exposes `chat.NewHandler(
 
 ## Features demonstrated
 
-- `s.Broadcast` and `HandleSelf` for delivering messages to connected sockets
+- Typed `live.NewView[ChatInstance]`, `s.Broadcast`, and `live.HandleSelfPayload` for delivering messages across local and PubSub-backed sockets
 - `live-submit="send"` form handling
 - `live-update="append"` with unique `id="{{$msg.ID}}"` per message so the server does not keep full chat history in memory
 - `live-hook="chat"` (`mounted` hook) clearing the input field on submit

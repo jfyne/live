@@ -73,8 +73,7 @@ func TestCustomError(t *testing.T) {
 }
 
 func TestUploadsEndToEnd(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	staticPath := t.TempDir()
 	mux, err := newMux(ctx, staticPath)

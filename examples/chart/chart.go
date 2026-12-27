@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	_ "embed"
-	"fmt"
 	"log/slog"
 	"math/rand/v2"
 	"net/http"
@@ -53,37 +52,33 @@ type chartData struct {
 	Sales []int
 }
 
-func chartDataFromSocket(s *live.Socket) chartData {
-	d, ok := s.Assigns().(chartData)
-	if !ok {
-		return chartData{Sales: rand.Perm(9)}
-	}
-	return d
-}
-
 func newHandler() (*live.Handler, error) {
 	t, err := examples.ParseTemplates(viewHTML)
 	if err != nil {
 		return nil, err
 	}
 
-	h := live.NewHandler(live.WithTemplateRenderer(t))
-
-	h.MountHandler = func(ctx context.Context, s *live.Socket) (any, error) {
-		return chartDataFromSocket(s), nil
+	v, err := live.NewView[chartData](
+		live.WithViewTemplate[chartData](t),
+		live.WithViewMount(func(_ context.Context, s *live.SocketOf[chartData]) error {
+			if !s.HasState() {
+				s.Set(chartData{Sales: rand.Perm(9)})
+			}
+			return nil
+		}),
+	)
+	if err != nil {
+		return nil, err
 	}
 
 	// Server side events.
 	// Regenerate event updates the chart with new sales data.
-	h.HandleSelf(regenerate, func(ctx context.Context, s *live.Socket, d any) (any, error) {
-		sales, ok := d.([]int)
-		if !ok {
-			return s.Assigns(), fmt.Errorf("expected []int for regenerate, got %T", d)
-		}
-		return chartData{Sales: slices.Clone(sales)}, nil
+	live.HandleSelfPayload(v, regenerate, func(_ context.Context, s *live.SocketOf[chartData], sales []int) error {
+		s.Set(chartData{Sales: slices.Clone(sales)})
+		return nil
 	})
 
-	return h, nil
+	return v.Handler(), nil
 }
 
 func newMux(ctx context.Context, interval time.Duration) (http.Handler, *RandomEngine, error) {

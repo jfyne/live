@@ -4,9 +4,9 @@ Demonstrates pushing periodic server-side updates to a single connected client.
 
 ## Features demonstrated
 
-- Starting background work only when `s.Connected()` is true (WebSocket mount, not initial HTTP GET)
-- Using a single `time.NewTicker(time.Second)` that stops when `ctx.Done()` fires
-- Sending self events with `s.Self` and handling them via `HandleSelf`
+- Typed `live.NewView[clock]` with `WithViewMount` initializing state when `!s.HasState()`
+- Starting socket-scoped background work with `s.Go` (skipped on HTTP GET, canceled on disconnect)
+- Using a single `time.NewTicker(time.Second)` sending `s.Self` events handled via `live.HandleSelfPayload`
 - Updating both the document `<title>` and `<time>` element live
 
 ## Run

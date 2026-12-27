@@ -179,8 +179,7 @@ func TestBurstDoesNotCloseConnection(t *testing.T) {
 	h.RenderHandler = func(ctx context.Context, rc *RenderContext) (io.Reader, error) {
 		return strings.NewReader("<html><body>page</body></html>"), nil
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	server := httptest.NewServer(NewHttpHandler(ctx, h))
 	defer server.Close()
 	conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http"), &websocket.DialOptions{

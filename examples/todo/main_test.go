@@ -42,8 +42,7 @@ func TestValidateMessage(t *testing.T) {
 }
 
 func TestTodoFlow(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	mux, err := newMux(ctx)
 	if err != nil {

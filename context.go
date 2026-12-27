@@ -12,7 +12,21 @@ const (
 	writerKey  contextKey = "context_writer"
 	// socketIDKey holds the socket ID a page sent in its URL.
 	socketIDKey contextKey = "context_socket_id"
+	// actorSocketKey marks execution running on the socket's actor goroutine.
+	actorSocketKey contextKey = "context_actor_socket"
 )
+
+func contextWithActorSocket(ctx context.Context, s *Socket) context.Context {
+	return context.WithValue(ctx, actorSocketKey, s)
+}
+
+func actorSocket(ctx context.Context) *Socket {
+	if ctx == nil {
+		return nil
+	}
+	s, _ := ctx.Value(actorSocketKey).(*Socket)
+	return s
+}
 
 // contextWithRequest embed the initiating request within the context.
 func contextWithRequest(ctx context.Context, r *http.Request) context.Context {

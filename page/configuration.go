@@ -3,86 +3,93 @@ package page
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 
 	"github.com/jfyne/live"
 )
 
-// ComponentConfig configures a component.
-type ComponentConfig func(c *Component) error
+// RootConstructor builds the root component for a socket.
+type RootConstructor func(ctx context.Context, s *live.Socket) (AnyComponent, error)
 
-// WithRegister set a register handler on the component.
-func WithRegister(fn RegisterHandler) ComponentConfig {
-	return func(c *Component) error {
-		c.Register = fn
-		return nil
-	}
-}
-
-// WithMount set a mount handler on the component.
-func WithMount(fn MountHandler) ComponentConfig {
-	return func(c *Component) error {
-		c.Mount = fn
-		return nil
-	}
-}
-
-// WithRender set a render handler on the component.
-func WithRender(fn RenderHandler) ComponentConfig {
-	return func(c *Component) error {
-		c.Render = fn
-		return nil
-	}
-}
-
-// WithComponentMount set the live.Handler to mount the root component.
-func WithComponentMount(construct ComponentConstructor) live.HandlerConfig {
+// WithRoot configures a live.Handler to mount, render, dispatch events/self/
+// broadcast/params, and tear down a per-socket page component tree.
+//
+// Because component handlers are declarative and dispatched via live.Handler's
+// fallback hooks, dynamic component IDs never grow Handler maps and WithParams
+// runs on initial HTTP GET as well as WebSocket connect and live-patch updates.
+func WithRoot(construct RootConstructor) live.HandlerConfig {
 	return func(h *live.Handler) error {
-		prevUnmount := h.UnmountHandler
-		h.UnmountHandler = func(s *live.Socket) error {
-			if s != nil {
-				unregisterSocket(h, s.ID())
-			}
-			if prevUnmount != nil {
-				return prevUnmount(s)
-			}
-			return nil
+		if construct == nil {
+			return errors.New("root constructor cannot be nil")
 		}
 		h.MountHandler = func(ctx context.Context, s *live.Socket) (any, error) {
-			root, err := construct(ctx, h, s)
+			root, err := construct(ctx, s)
 			if err != nil {
 				return nil, fmt.Errorf("failed to construct root component: %w", err)
 			}
-			if s.Connected() {
-				if err := root.Register(root); err != nil {
-					return nil, err
+			if root == nil {
+				return nil, errors.New("root constructor returned nil component")
+			}
+			p := newPage(ctx, s)
+			if s != nil && s.Connected() {
+				s.Assign(p)
+			}
+			if err := p.mountComponent("", root); err != nil {
+				_ = p.Unmount()
+				if s != nil && s.Connected() {
+					s.Assign(nil)
 				}
+				return nil, fmt.Errorf("failed to mount root component: %w", err)
 			}
-			if err := root.Mount(ctx, root); err != nil {
-				return nil, err
-			}
-			return root, nil
+			return p, nil
 		}
-		return nil
-	}
-}
-
-// WithComponentRenderer set the live.Handler to use a root component to render.
-func WithComponentRenderer() live.HandlerConfig {
-	return func(h *live.Handler) error {
-		h.RenderHandler = func(_ context.Context, data *live.RenderContext) (io.Reader, error) {
-			c, ok := data.Assigns.(*Component)
-			if !ok {
-				return nil, fmt.Errorf("root render data is not a component")
+		h.RenderHandler = func(_ context.Context, rc *live.RenderContext) (io.Reader, error) {
+			p, ok := rc.Assigns.(*Page)
+			if !ok || p == nil {
+				return nil, errors.New("root render data is not a page")
 			}
-			c.Uploads = data.Uploads
 			var buf bytes.Buffer
-			if err := c.Render(&buf, c); err != nil {
+			if err := p.render(&buf, rc); err != nil {
 				return nil, err
 			}
 			return &buf, nil
 		}
+		h.HandleFallbackEvent(func(ctx context.Context, s *live.Socket, event string, params live.Params) (any, error) {
+			p, ok := s.Assigns().(*Page)
+			if !ok || p == nil {
+				return s.Assigns(), live.ErrNoEventHandler
+			}
+			err := p.dispatchEvent(ctx, event, params)
+			return s.Assigns(), err
+		})
+		h.HandleFallbackSelf(func(ctx context.Context, s *live.Socket, event string, data any) (any, error) {
+			p, ok := s.Assigns().(*Page)
+			if !ok || p == nil {
+				return s.Assigns(), live.ErrNoEventHandler
+			}
+			err := p.dispatchSelf(ctx, event, data)
+			return s.Assigns(), err
+		})
+		h.HandleParams(func(ctx context.Context, s *live.Socket, params live.Params) (any, error) {
+			p, ok := s.Assigns().(*Page)
+			if !ok || p == nil {
+				return s.Assigns(), nil
+			}
+			err := p.dispatchParams(ctx, params)
+			return s.Assigns(), err
+		})
+		h.HandleUnmount(func(s *live.Socket) error {
+			if s == nil {
+				return nil
+			}
+			p, ok := s.Assigns().(*Page)
+			if !ok || p == nil {
+				return nil
+			}
+			return p.Unmount()
+		})
 		return nil
 	}
 }

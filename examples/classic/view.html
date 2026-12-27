@@ -1,0 +1,18 @@
+{{ define "title" }}Classic Handler Example{{ end }}
+{{ define "view" }}
+<main>
+    <h1>Classic <code>live.Handler</code></h1>
+    <p>Value: <strong id="value">{{.Assigns.Value}}</strong></p>
+    <p>Step: <strong id="step">{{.Assigns.Step}}</strong></p>
+    {{if .Assigns.Note}}<p id="note">{{.Assigns.Note}}</p>{{end}}
+    <div>
+        <button type="button" live-click="dec">-</button>
+        <button type="button" live-click="inc">+</button>
+        <button type="button" live-click="ping">Ping self</button>
+    </div>
+    <p>
+        <a live-patch href="?step=5">Set step to 5</a>
+        <a live-patch href="?step=1">Reset step to 1</a>
+    </p>
+</main>
+{{ end }}

@@ -25,41 +25,30 @@ type counter struct {
 	Value int
 }
 
-func counterFromSocket(s *live.Socket) counter {
-	c, ok := s.Assigns().(counter)
-	if !ok {
-		return counter{}
-	}
-	return c
-}
-
 func newHandler() (*live.Handler, error) {
 	t, err := examples.ParseTemplates(viewHTML)
 	if err != nil {
 		return nil, err
 	}
 
-	h := live.NewHandler(live.WithTemplateRenderer(t))
-
-	h.MountHandler = func(ctx context.Context, s *live.Socket) (any, error) {
-		return counterFromSocket(s), nil
+	v, err := live.NewView[counter](live.WithViewTemplate[counter](t))
+	if err != nil {
+		return nil, err
 	}
 
 	// Increment event: each click increases the count by one.
-	h.HandleEvent(inc, func(ctx context.Context, s *live.Socket, _ live.Params) (any, error) {
-		c := counterFromSocket(s)
-		c.Value++
-		return c, nil
+	v.HandleEvent(inc, func(_ context.Context, s *live.SocketOf[counter], _ live.Params) error {
+		s.Update(func(c *counter) { c.Value++ })
+		return nil
 	})
 
 	// Decrement event: each click decreases the count by one.
-	h.HandleEvent(dec, func(ctx context.Context, s *live.Socket, _ live.Params) (any, error) {
-		c := counterFromSocket(s)
-		c.Value--
-		return c, nil
+	v.HandleEvent(dec, func(_ context.Context, s *live.SocketOf[counter], _ live.Params) error {
+		s.Update(func(c *counter) { c.Value-- })
+		return nil
 	})
 
-	return h, nil
+	return v.Handler(), nil
 }
 
 func newMux(ctx context.Context) (http.Handler, error) {

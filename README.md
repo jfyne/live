@@ -28,6 +28,7 @@ Discord server is [here](https://discord.gg/TuMNaXJMUG).
 - [Buttons](https://github.com/jfyne/live/tree/master/examples/buttons)
 - [Chart](https://github.com/jfyne/live/tree/master/examples/chart)
 - [Chat](https://github.com/jfyne/live/tree/master/examples/chat)
+- [Classic Handler](https://github.com/jfyne/live/tree/master/examples/classic)
 - [Clock](https://github.com/jfyne/live/tree/master/examples/clock)
 - [Cluster](https://github.com/jfyne/live/tree/master/examples/cluster)
 - [Error](https://github.com/jfyne/live/tree/master/examples/error)
@@ -53,7 +54,7 @@ See the [examples](https://github.com/jfyne/live/tree/master/examples) for usage
 
 ### First handler
 
-Here is an example demonstrating how we would make a simple thermostat. Live is compatible
+Here is an example demonstrating how we would make a simple thermostat using the recommended typed `live.View[S]` API. Live is compatible
 with `net/http`.
 
 [embedmd]:# (example_test.go)
@@ -61,96 +62,55 @@ with `net/http`.
 package live
 
 import (
-	"bytes"
 	"context"
 	"html/template"
-	"io"
 	"net/http"
 )
 
-// Model of our thermostat.
+// ThermoModel holds the state of our thermostat.
 type ThermoModel struct {
 	C float32
 }
 
-// Helper function to get the model from the socket data.
-func NewThermoModel(s *Socket) *ThermoModel {
-	m, ok := s.Assigns().(*ThermoModel)
-	// If we haven't already initialised set up.
-	if !ok {
-		m = &ThermoModel{
-			C: 19.5,
-		}
-	}
-	return m
-}
+var thermoTmpl = template.Must(template.New("thermo").Parse(`
+	<div>{{.State.C}}</div>
+	<button live-click="temp-up">+</button>
+	<button live-click="temp-down">-</button>
+	<!-- Include to make live work -->
+	<script src="/live.js"></script>
+`))
 
-// thermoMount initialises the thermostat state. Data returned in the mount function will
-// automatically be assigned to the socket.
-func thermoMount(ctx context.Context, s *Socket) (any, error) {
-	return NewThermoModel(s), nil
-}
-
-// tempUp on the temp up event, increase the thermostat temperature by .1 C. An EventHandler function
-// is called with the original request context of the socket, the socket itself containing the current
-// state and and params that came from the event. Params contain query string parameters and any
-// `live-value-` bindings.
-func tempUp(ctx context.Context, s *Socket, p Params) (any, error) {
-	model := NewThermoModel(s)
-	model.C += 0.1
-	return model, nil
-}
-
-// tempDown on the temp down event, decrease the thermostat temperature by .1 C.
-func tempDown(ctx context.Context, s *Socket, p Params) (any, error) {
-	model := NewThermoModel(s)
-	model.C -= 0.1
-	return model, nil
-}
-
-// Example shows a simple temperature control using the
+// Example shows a simple temperature control using the typed View API and the
 // "live-click" event.
 func Example() {
-
-	// Setup the handler.
-	h := NewHandler()
-
-	// Mount function is called on initial HTTP load and then initial web
-	// socket connection. This should be used to create the initial state,
-	// the socket Connected func will be true if the mount call is on a web
-	// socket connection.
-	h.MountHandler = thermoMount
-
-	// Provide a render function. Here we are doing it manually, but there is a
-	// provided WithTemplateRenderer which can be used to work with `html/template`
-	h.RenderHandler = func(ctx context.Context, data *RenderContext) (io.Reader, error) {
-		tmpl, err := template.New("thermo").Parse(`
-            <div>{{.Assigns.C}}</div>
-            <button live-click="temp-up">+</button>
-            <button live-click="temp-down">-</button>
-            <!-- Include to make live work -->
-            <script src="/live.js"></script>
-        `)
-		if err != nil {
-			return nil, err
-		}
-		var buf bytes.Buffer
-		if err := tmpl.Execute(&buf, data); err != nil {
-			return nil, err
-		}
-		return &buf, nil
+	// Create a typed View backed by a pre-parsed html/template.
+	// WithViewMount initializes the state when a new page loads.
+	v, err := NewView[ThermoModel](
+		WithViewTemplate[ThermoModel](thermoTmpl),
+		WithViewMount(func(_ context.Context, s *SocketOf[ThermoModel]) error {
+			if !s.HasState() {
+				s.Set(ThermoModel{C: 19.5})
+			}
+			return nil
+		}),
+	)
+	if err != nil {
+		panic(err)
 	}
 
-	// This handles the `live-click="temp-up"` button. First we load the model from
-	// the socket, increment the temperature, and then return the new state of the
-	// model. Live will now calculate the diff between the last time it rendered and now,
-	// produce a set of diffs and push them to the browser to update.
-	h.HandleEvent("temp-up", tempUp)
+	// Update atomically modifies the socket's ThermoModel snapshot and Live
+	// diffs and pushes the minimal DOM patch to the browser.
+	v.HandleEvent("temp-up", func(_ context.Context, s *SocketOf[ThermoModel], _ Params) error {
+		s.Update(func(m *ThermoModel) { m.C += 0.1 })
+		return nil
+	})
 
-	// This handles the `live-click="temp-down"` button.
-	h.HandleEvent("temp-down", tempDown)
+	v.HandleEvent("temp-down", func(_ context.Context, s *SocketOf[ThermoModel], _ Params) error {
+		s.Update(func(m *ThermoModel) { m.C -= 0.1 })
+		return nil
+	})
 
-	http.Handle("/thermostat", NewHttpHandler(context.Background(), h))
+	http.Handle("/thermostat", NewHttpHandler(context.Background(), v.Handler()))
 
 	// This serves the JS needed to make live work.
 	http.Handle("/live.js", Javascript{})
@@ -164,9 +124,13 @@ is required to be included for it to work. You can also use the companion
 [npm package](https://www.npmjs.com/package/@jfyne/live) to add to any existing web app build
 pipeline.
 
+### Classic `live.Handler` API
+
+The original untyped `live.NewHandler` + `live.WithTemplateRenderer` + `.Assigns` API remains fully supported for backwards compatibility. See the [classic handler example](https://github.com/jfyne/live/tree/master/examples/classic).
+
 ### Live components
 
-Live can also render components. These are an easy way to encapsulate event logic and make it repeatable across a page.
+When a page grows multiple independent stateful widgets or you want reusable interactive widgets across routes, use the `page` package. Each socket owns a typed `page.Component[S]` tree with scoped events, child `Mount`/`Unmount`, component-scoped `c.Go` goroutines, `WithBroadcast`, and safe `html/template` or `gomponents` composition.
 The [components examples](https://github.com/jfyne/live/tree/master/examples/components) show how to create
 components. Those are then used in the [world clocks example](https://github.com/jfyne/live/tree/master/examples/clocks).
 
@@ -176,38 +140,28 @@ package page
 
 import (
 	"context"
-	"io"
 	"net/http"
 
 	"github.com/jfyne/live"
 )
 
 // NewGreeter creates a new greeter component.
-func NewGreeter(ID string, h *live.Handler, s *live.Socket, name string) (*Component, error) {
-	return NewComponent(
-		ID,
-		h,
-		s,
-		WithMount(func(ctx context.Context, c *Component) error {
-			c.State = name
-			return nil
-		}),
-		WithRender(func(w io.Writer, c *Component) error {
-			// Render the greeter, here we are including the script just to make this toy example work.
-			return HTML(`
-                <div class="greeter">Hello {{.}}</div>
-                <script src="/live.js"></script>
-            `, c).Render(w)
-		}),
+func NewGreeter(id, name string) (*Component[string], error) {
+	return New[string](
+		id,
+		WithState(name),
+		WithHTML[string](`
+			<div class="greeter">Hello {{.State}}</div>
+			<script src="/live.js"></script>
+		`),
 	)
 }
 
 func Example() {
 	h := live.NewHandler(
-		WithComponentMount(func(ctx context.Context, h *live.Handler, s *live.Socket) (*Component, error) {
-			return NewGreeter("hello-id", h, s, "World!")
+		WithRoot(func(_ context.Context, _ *live.Socket) (AnyComponent, error) {
+			return NewGreeter("hello-id", "World!")
 		}),
-		WithComponentRenderer(),
 	)
 
 	http.Handle("/", live.NewHttpHandler(context.Background(), h))

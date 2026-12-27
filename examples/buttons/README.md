@@ -6,7 +6,7 @@ Demonstrates a counter wired to both button clicks and keyboard events.
 
 - `live-click` for decrement (`dec`) and increment (`inc`) buttons
 - `live-window-keyup` filtered with `live-key="ArrowDown"` and `live-key="ArrowUp"`
-- Immutable value state updates on the socket
+- Typed `live.NewView[counter]` with atomic `s.Update` state transitions
 
 ## Run
 

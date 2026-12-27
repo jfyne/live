@@ -43,8 +43,7 @@ func TestGetPageOfItems(t *testing.T) {
 }
 
 func TestPaginationGetAndPatchURL(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	mux, err := newMux(ctx)
 	if err != nil {

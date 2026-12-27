@@ -31,7 +31,7 @@
                     x-show="isOpen"
                     x-ref="suggestions"
                 >
-                    {{ range $idx, $i := .Assigns.Suggestions }}
+                    {{ range $idx, $i := .State.Suggestions }}
                     <li
                         id="item-{{$idx}}"
                         x-ref="item-{{$idx}}"
@@ -52,7 +52,7 @@
 
         <div class="selected">
             <ul>
-                {{ range $idx, $i := .Assigns.Selected }}
+                {{ range $idx, $i := .State.Selected }}
                 <li id="selected-item-{{$idx}}" class="item">{{$i.Name}}</li>
                 {{ end }}
             </ul>

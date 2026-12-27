@@ -1,12 +1,12 @@
 # World Clocks example
 
-Runnable application showcasing Live's `page` component API by wiring `page.WithComponentMount` and `page.WithComponentRenderer` to the reusable [`components`](../components) package.
+Runnable application showcasing Live's typed `page` component API by wiring `page.WithRoot` to the reusable [`components`](../components) package.
 
 ## Features demonstrated
 
-- Mounting a root page component with `page.WithComponentMount`
-- Rendering component trees with `page.WithComponentRenderer`
-- Dynamically adding independent ticking clock components by timezone
+- Mounting a typed root component tree with `page.WithRoot`
+- Rendering nested `html/template` clocks inside a `gomponents` root component with `rc.Node`
+- Dynamically adding and removing independent ticking clock components with automatic goroutine cleanup
 
 ## Run
 

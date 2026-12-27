@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	_ "embed"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -24,14 +23,6 @@ type clock struct {
 	Time time.Time
 }
 
-func clockFromSocket(s *live.Socket) clock {
-	c, ok := s.Assigns().(clock)
-	if !ok {
-		return clock{Time: time.Now()}
-	}
-	return c
-}
-
 func (c clock) FormattedTime() string {
 	return c.Time.Format("15:04:05")
 }
@@ -42,16 +33,16 @@ func newHandler(tickInterval time.Duration) (*live.Handler, error) {
 		return nil, err
 	}
 
-	h := live.NewHandler(live.WithTemplateRenderer(t))
+	v, err := live.NewView[clock](
+		live.WithViewTemplate[clock](t),
+		live.WithViewMount(func(_ context.Context, s *live.SocketOf[clock]) error {
+			if !s.HasState() {
+				s.Set(clock{Time: time.Now()})
+			}
 
-	h.MountHandler = func(ctx context.Context, s *live.Socket) (any, error) {
-		// Transform the socket data into our view model if available.
-		c := clockFromSocket(s)
-
-		// When mounting the websocket connection, start a single ticker that
-		// stops when the connection context is canceled.
-		if s.Connected() {
-			go func() {
+			// s.Go skips HTTP GET renders, waits until mount commits state,
+			// and cancels when the WebSocket disconnects.
+			s.Go(func(ctx context.Context) {
 				ticker := time.NewTicker(tickInterval)
 				defer ticker.Stop()
 				for {
@@ -64,21 +55,21 @@ func newHandler(tickInterval time.Duration) (*live.Handler, error) {
 						}
 					}
 				}
-			}()
-		}
-		return c, nil
+			})
+			return nil
+		}),
+	)
+	if err != nil {
+		return nil, err
 	}
 
-	// tick event updates the clock on each tick.
-	h.HandleSelf(tick, func(ctx context.Context, s *live.Socket, d any) (any, error) {
-		now, ok := d.(time.Time)
-		if !ok {
-			return s.Assigns(), fmt.Errorf("expected time.Time for tick, got %T", d)
-		}
-		return clock{Time: now}, nil
+	// HandleSelfPayload decodes and validates the tick event payload as time.Time.
+	live.HandleSelfPayload(v, tick, func(_ context.Context, s *live.SocketOf[clock], now time.Time) error {
+		s.Set(clock{Time: now})
+		return nil
 	})
 
-	return h, nil
+	return v.Handler(), nil
 }
 
 func newMux(ctx context.Context, tickInterval time.Duration) (http.Handler, error) {

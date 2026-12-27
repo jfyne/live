@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"regexp"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -29,29 +31,27 @@ func TestNewClockState(t *testing.T) {
 	if _, err := NewClockState("Mars/Olympus_Mons"); err == nil {
 		t.Error("expected error for invalid timezone")
 	}
-	cs, err := NewClockState("UTC")
+	cs, err := NewClockState(" UTC ")
 	if err != nil {
 		t.Fatalf("unexpected error for UTC: %v", err)
 	}
+	if cs.TZ != "UTC" {
+		t.Errorf("TZ = %q, want UTC", cs.TZ)
+	}
 	later := time.Unix(100, 0).UTC()
 	updated := cs.Update(later)
-	if updated == cs {
-		t.Error("Update should return a new ClockState snapshot")
-	}
 	if updated.FormattedTime() != "00:01:40" {
 		t.Errorf("FormattedTime() = %q, want 00:01:40", updated.FormattedTime())
 	}
 }
 
-func TestPageComponentValidateAndAddClock(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+func TestPageComponentValidateAddTickAndRemoveClock(t *testing.T) {
+	ctx := t.Context()
 
 	h := live.NewHandler(
-		page.WithComponentMount(func(ctx context.Context, h *live.Handler, s *live.Socket) (*page.Component, error) {
-			return NewPage("app", h, s, "Clocks")
+		page.WithRoot(func(_ context.Context, _ *live.Socket) (page.AnyComponent, error) {
+			return NewPageWithInterval("app", "Clocks", 20*time.Millisecond)
 		}),
-		page.WithComponentRenderer(),
 	)
 	srv := httptest.NewServer(live.NewHttpHandler(ctx, h))
 	defer srv.Close()
@@ -100,16 +100,23 @@ func TestPageComponentValidateAndAddClock(t *testing.T) {
 		t.Fatalf("first event = %q, want %q", ev.T, live.EventConnect)
 	}
 
+	var writeMu sync.Mutex
 	send := func(id int, typ string, data map[string]string) string {
 		t.Helper()
 		payload, _ := json.Marshal(data)
 		msg, _ := json.Marshal(live.Event{T: typ, ID: id, Data: payload})
-		if err := conn.Write(t.Context(), websocket.MessageText, msg); err != nil {
+		writeMu.Lock()
+		err := conn.Write(t.Context(), websocket.MessageText, msg)
+		writeMu.Unlock()
+		if err != nil {
 			t.Fatal(err)
 		}
 		var html strings.Builder
 		for {
 			ev := readEvent()
+			if ev.T == live.EventError {
+				t.Fatalf("unexpected EventError: %s", ev.Data)
+			}
 			if ev.T == live.EventPatch {
 				var patches []live.Patch
 				if err := json.Unmarshal(ev.Data, &patches); err != nil {
@@ -125,13 +132,44 @@ func TestPageComponentValidateAndAddClock(t *testing.T) {
 		}
 	}
 
-	if got := send(1, "app--"+validateTZ, map[string]string{"tz": "Invalid/Zone"}); !strings.Contains(got, "does not exist") {
+	if got := send(1, "app--"+validateTZ, map[string]string{"tz": "   "}); !strings.Contains(got, "Timezone is required") {
+		t.Errorf("empty tz patch = %q, want Timezone is required", got)
+	}
+	if got := send(2, "app--"+validateTZ, map[string]string{"tz": "Invalid/Zone"}); !strings.Contains(got, "does not exist") {
 		t.Errorf("invalid tz patch = %q, want validation error", got)
 	}
-	if got := send(2, "app--"+validateTZ, map[string]string{"tz": " UTC "}); strings.Contains(got, "does not exist") {
+	if got := send(3, "app--"+validateTZ, map[string]string{"tz": " UTC "}); strings.Contains(got, "does not exist") || strings.Contains(got, "required") {
 		t.Errorf("valid tz patch = %q, did not expect validation error", got)
 	}
-	if got := send(3, "app--"+addTime, map[string]string{"tz": " UTC "}); !strings.Contains(got, ">UTC</p>") {
-		t.Errorf("add-time patch = %q, want UTC clock", got)
+	// Submitting an invalid timezone sets ValidationError instead of EventError.
+	if got := send(4, "app--"+addTime, map[string]string{"tz": "Invalid/Zone"}); !strings.Contains(got, "does not exist") {
+		t.Errorf("invalid submit patch = %q, want validation error", got)
+	}
+	if got := send(5, "app--"+addTime, map[string]string{"tz": " UTC "}); !strings.Contains(got, ">UTC</p>") || !strings.Contains(got, `id="clock-1"`) {
+		t.Errorf("add-time patch = %q, want clock-1 UTC clock", got)
+	}
+	withClock := runtime.NumGoroutine()
+
+	// Send repeated validation events while clock-1 ticks rapidly under -race.
+	for i := range 5 {
+		_ = send(10+i, "app--"+validateTZ, map[string]string{"tz": "UTC"})
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// Remove clock-1 and verify it disappears and its ticker goroutine stops.
+	if got := send(20, "clock-1--"+remove, nil); strings.Contains(got, `id="clock-1"`) {
+		t.Errorf("after remove, patch still contained clock-1: %q", got)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for runtime.NumGoroutine() >= withClock && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := runtime.NumGoroutine(); got >= withClock {
+		t.Errorf("expected clock-1 ticker goroutine to stop after remove (before=%d, after=%d)", withClock, got)
+	}
+
+	// Adding another clock gets monotonic ID clock-2 (no collision).
+	if got := send(21, "app--"+addTime, map[string]string{"tz": "UTC"}); !strings.Contains(got, `id="clock-2"`) {
+		t.Errorf("second clock patch = %q, want clock-2", got)
 	}
 }

@@ -32,14 +32,6 @@ type model struct {
 	Uploads []string
 }
 
-func modelFromSocket(s *live.Socket) model {
-	m, ok := s.Assigns().(model)
-	if !ok {
-		return model{Uploads: []string{}}
-	}
-	return model{Uploads: slices.Clone(m.Uploads)}
-}
-
 // customError formats upload validation errors.
 func customError(u *live.Upload, err error) string {
 	var msg []string
@@ -74,38 +66,40 @@ func newHandler(staticPath string) (*live.Handler, error) {
 		return nil, err
 	}
 
-	h := live.NewHandler(live.WithTemplateRenderer(t))
-
-	// AllowUploads configures what files are accepted on this socket.
-	h.MountHandler = func(ctx context.Context, s *live.Socket) (any, error) {
-		s.AllowUploads(&live.UploadConfig{
-			Name:     "photos",
-			MaxFiles: 3,
-			MaxSize:  1 * 1024 * 1024,
-			Accept:   []string{"image/png"},
-		})
-		return modelFromSocket(s), nil
+	v, err := live.NewView[model](
+		live.WithViewTemplate[model](t),
+		live.WithViewMount(func(_ context.Context, s *live.SocketOf[model]) error {
+			// AllowUploads configures what files are accepted on this socket.
+			s.AllowUploads(&live.UploadConfig{
+				Name:     "photos",
+				MaxFiles: 3,
+				MaxSize:  1 * 1024 * 1024,
+				Accept:   []string{"image/png"},
+			})
+			return nil
+		}),
+	)
+	if err != nil {
+		return nil, err
 	}
 
 	// On form change we validate upload metadata.
-	h.HandleEvent(validate, func(ctx context.Context, s *live.Socket, p live.Params) (any, error) {
-		m := modelFromSocket(s)
-		live.ValidateUploads(s, p)
-		return m, nil
+	v.HandleEvent(validate, func(_ context.Context, s *live.SocketOf[model], p live.Params) error {
+		live.ValidateUploads(s.Socket, p)
+		return nil
 	})
 
 	// On form save, the client posts the files first and then sends this event.
 	// ConsumeUploads moves the staged files into staticPath safely.
-	h.HandleEvent(save, func(ctx context.Context, s *live.Socket, p live.Params) (any, error) {
-		m := modelFromSocket(s)
-
+	v.HandleEvent(save, func(_ context.Context, s *live.SocketOf[model], _ live.Params) error {
 		root, err := os.OpenRoot(staticPath)
 		if err != nil {
-			return m, fmt.Errorf("open upload directory: %w", err)
+			return fmt.Errorf("open upload directory: %w", err)
 		}
 		defer root.Close()
 
-		errs := live.ConsumeUploads(s, "photos", func(u *live.Upload) error {
+		var saved []string
+		errs := live.ConsumeUploads(s.Socket, "photos", func(u *live.Upload) error {
 			name, err := safeFilename(u.Name)
 			if err != nil {
 				return err
@@ -132,17 +126,22 @@ func newHandler(staticPath string) (*live.Handler, error) {
 				return err
 			}
 
-			m.Uploads = append(m.Uploads, name)
+			saved = append(saved, name)
 			return nil
 		})
+		if len(saved) > 0 {
+			s.Update(func(m *model) {
+				m.Uploads = append(slices.Clone(m.Uploads), saved...)
+			})
+		}
 		if len(errs) > 0 {
-			return m, errors.Join(errs...)
+			return errors.Join(errs...)
 		}
 
-		return m, nil
+		return nil
 	})
 
-	return h, nil
+	return v.Handler(), nil
 }
 
 func newMux(ctx context.Context, staticPath string) (http.Handler, error) {

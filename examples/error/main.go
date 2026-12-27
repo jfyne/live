@@ -25,32 +25,35 @@ func newHandler() (*live.Handler, error) {
 		return nil, err
 	}
 
-	h := live.NewHandler(live.WithTemplateRenderer(t))
-
-	// Uncomment the below to see the server respond with an error immediately.
-	//
-	// h.MountHandler = func(ctx context.Context, s *live.Socket) (any, error) {
-	// 	return nil, errors.New("mount failure")
-	// }
-
-	h.ErrorHandler = func(ctx context.Context, err error) {
-		w := live.Writer(ctx)
-		if w == nil {
-			slog.Error("handler error without response writer", "err", err)
-			return
-		}
-		http.Error(w, "this is a bad request: "+err.Error(), http.StatusBadRequest)
+	v, err := live.NewView[struct{}](
+		live.WithViewTemplate[struct{}](t),
+		// Uncomment the option below to see the server respond with an error immediately.
+		//
+		// live.WithViewMount(func(_ context.Context, _ *live.SocketOf[struct{}]) error {
+		// 	return errors.New("mount failure")
+		// }),
+		live.WithViewError[struct{}](func(ctx context.Context, err error) {
+			w := live.Writer(ctx)
+			if w == nil {
+				slog.Error("handler error without response writer", "err", err)
+				return
+			}
+			http.Error(w, "this is a bad request: "+err.Error(), http.StatusBadRequest)
+		}),
+	)
+	if err != nil {
+		return nil, err
 	}
 
-	h.HandleEvent(problem, func(ctx context.Context, s *live.Socket, p live.Params) (any, error) {
+	v.HandleEvent(problem, func(_ context.Context, _ *live.SocketOf[struct{}], p live.Params) error {
 		msg := p.String("msg")
 		if msg == "" {
 			msg = "hello"
 		}
-		return nil, errors.New(msg)
+		return errors.New(msg)
 	})
 
-	return h, nil
+	return v.Handler(), nil
 }
 
 func newMux(ctx context.Context) (http.Handler, error) {

@@ -1,0 +1,25 @@
+{
+    "$schema": "./node_modules/oxlint/configuration_schema.json",
+    "plugins": ["typescript", "unicorn", "oxc"],
+    "categories": {
+        "correctness": "error",
+        "suspicious": "warn"
+    },
+    "rules": {
+        "unicorn/no-array-reverse": "off",
+        "unicorn/no-array-sort": "off"
+    },
+    "env": {
+        "browser": true,
+        "es2024": true
+    },
+    "overrides": [
+        {
+            "files": ["src/**/*.spec.ts", "src/test-dom.ts"],
+            "env": {
+                "node": true
+            }
+        }
+    ],
+    "ignorePatterns": ["browser/**", "dist/**"]
+}

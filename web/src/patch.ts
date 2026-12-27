@@ -1,8 +1,9 @@
-import { LiveEvent, EventDispatch } from "./event";
-import { Forms } from "./forms";
+import { elementHook } from "./element.ts";
+import type { EventDispatch, LiveEvent } from "./event.ts";
+import type { Forms } from "./forms.ts";
 import {
-    PatchEvent,
     Append,
+    Noop,
     Prepend,
     Replace,
     Sync,
@@ -11,113 +12,199 @@ import {
     diffHead,
     diffPages,
     parsePage,
-} from "./sync";
+    type PatchEvent,
+} from "./sync.ts";
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+const MATHML_NS = "http://www.w3.org/1998/Math/MathML";
 
 /**
- * Handle patches from the backend.
+ * Instance-scoped DOM patcher with namespace-aware fragment parsing and full
+ * subtree hook lifecycle management.
  */
-export class Patch {
+export class Patcher {
     // The page as the server last described it. The DOM is no substitute, as
     // hooks and other scripts change that.
-    private static page: Document | null = null;
+    private page: Document | null = null;
+    private readonly dispatch: EventDispatch;
+    private readonly forms: Forms;
+
+    constructor(dispatch: EventDispatch, forms: Forms) {
+        this.dispatch = dispatch;
+        this.forms = forms;
+    }
+
+    /**
+     * Clear the tracked server page.
+     */
+    public reset(): void {
+        this.page = null;
+    }
 
     /**
      * Set the page that the next patches start from.
      */
-    static setPage(html: string) {
+    public setPage(html: string): void {
         this.page = parsePage(html);
     }
 
-    static handle(event: LiveEvent) {
-        Forms.dehydrate();
+    public handle(event: LiveEvent): void {
+        if (!Array.isArray(event.data)) {
+            return;
+        }
+        this.forms.dehydrate();
 
-        const patches = event.data;
-        patches.forEach((p: PatchEvent) => {
+        for (const p of event.data as PatchEvent[]) {
             if (p.Action === Sync) {
-                Patch.sync(p.HTML);
-                return;
+                this.sync(p.HTML);
+                continue;
             }
-            Patch.applyPatch(p);
-            Patch.updatePage(p);
-        });
+            this.applyPatch(p);
+            this.updatePage(p);
+        }
 
-        Forms.hydrate();
+        this.forms.hydrate();
     }
 
     /**
      * Change only what differs between the last known page and this one.
      */
-    private static sync(html: string) {
+    private sync(html: string): void {
         const from = this.page ?? currentPage();
         const to = parsePage(html);
         if (bodyTextChanged(from, to)) {
-            diffHead(from, to).forEach(Patch.applyPatch);
+            for (const p of diffHead(from, to)) {
+                this.applyPatch(p);
+            }
+            const oldChildren = Array.from(document.body.children);
+            for (const child of oldChildren) {
+                this.dispatch.beforeDestroySubtree(child, true);
+            }
             document.body.innerHTML = to.body.innerHTML;
+            for (const child of oldChildren) {
+                this.dispatch.destroyedSubtree(child, true);
+            }
+            this.dispatch.mountSubtree(document.body);
         } else {
-            diffPages(from, to).forEach(Patch.applyPatch);
+            for (const p of diffPages(from, to)) {
+                this.applyPatch(p);
+            }
         }
         this.page = to;
     }
 
-    private static updatePage(e: PatchEvent) {
-        const target = this.page?.querySelector(`*[${e.Anchor}]`);
+    private updatePage(e: PatchEvent): void {
+        if (e.Action === Noop) {
+            return;
+        }
+        const target = this.page?.querySelector(`[${e.Anchor}]`);
         if (!target) {
             return;
         }
-        const node = Patch.html2Node(e.HTML);
         switch (e.Action) {
             case Replace:
-                e.HTML === "" ? target.remove() : target.replaceWith(node);
+                if (e.HTML === "") {
+                    target.remove();
+                } else {
+                    target.replaceWith(this.html2Node(e.HTML, target.namespaceURI));
+                }
                 break;
             case Append:
-                target.append(node);
+                target.append(this.html2Node(e.HTML, target.namespaceURI));
                 break;
             case Prepend:
-                target.prepend(node);
+                target.prepend(this.html2Node(e.HTML, target.namespaceURI));
                 break;
         }
     }
 
-    private static applyPatch(e: PatchEvent) {
-        const target = document.querySelector(`*[${e.Anchor}]`);
+    private applyPatch(e: PatchEvent): void {
+        if (e.Action === Noop) {
+            return;
+        }
+        const target = document.querySelector(`[${e.Anchor}]`);
         if (target === null) {
             return;
         }
 
-        const newElement = Patch.html2Node(e.HTML);
         switch (e.Action) {
-            case 0: // NOOP
-                return;
-            case 1: // REPLACE
+            case Replace:
                 if (e.HTML === "") {
-                    EventDispatch.beforeDestroy(target);
+                    this.dispatch.beforeDestroySubtree(target, true);
                     target.remove();
-                    EventDispatch.destroyed(target);
+                    this.dispatch.destroyedSubtree(target, true);
                 } else {
-                    EventDispatch.beforeUpdate(target, newElement as Element);
-                    target.replaceWith(newElement);
-                    EventDispatch.updated(newElement as Element);
+                    const newNode = this.html2Node(e.HTML, target.namespaceURI);
+                    if (newNode instanceof Element) {
+                        const oldHook = elementHook(target);
+                        const newHook = elementHook(newNode);
+                        const sameHook = oldHook !== null && oldHook === newHook;
+                        const toDestroy = this.dispatch.collectHookedSubtree(target, !sameHook);
+                        for (const el of toDestroy) {
+                            this.dispatch.beforeDestroy(el);
+                        }
+                        this.dispatch.beforeUpdate(target, newNode);
+                        target.replaceWith(newNode);
+                        for (const el of toDestroy) {
+                            this.dispatch.destroyed(el);
+                        }
+                        if (sameHook) {
+                            this.dispatch.migrateHook(target, newNode);
+                        }
+                        this.dispatch.updated(newNode);
+                        this.dispatch.mountSubtree(newNode);
+                    } else {
+                        this.dispatch.beforeDestroySubtree(target, true);
+                        target.replaceWith(newNode);
+                        this.dispatch.destroyedSubtree(target, true);
+                    }
                 }
                 break;
-            case 2: // APPEND
-                EventDispatch.beforeUpdate(target, newElement as Element);
-                target.append(newElement);
-                EventDispatch.updated(target);
+            case Append: {
+                const newNode = this.html2Node(e.HTML, target.namespaceURI);
+                if (newNode instanceof Element) {
+                    this.dispatch.beforeUpdate(target, newNode);
+                }
+                target.append(newNode);
+                this.dispatch.updated(target);
+                if (newNode instanceof Element) {
+                    this.dispatch.mountSubtree(newNode);
+                }
                 break;
-            case 3: // PREPEND
-                EventDispatch.beforeUpdate(target, newElement as Element);
-                target.prepend(newElement);
-                EventDispatch.updated(target);
+            }
+            case Prepend: {
+                const newNode = this.html2Node(e.HTML, target.namespaceURI);
+                if (newNode instanceof Element) {
+                    this.dispatch.beforeUpdate(target, newNode);
+                }
+                target.prepend(newNode);
+                this.dispatch.updated(target);
+                if (newNode instanceof Element) {
+                    this.dispatch.mountSubtree(newNode);
+                }
                 break;
+            }
         }
     }
 
-    private static html2Node(html: string): Node {
+    private html2Node(html: string, namespaceURI: string | null): Node {
+        const trimmed = html.trim();
         const template = document.createElement("template");
-        html = html.trim();
-        template.innerHTML = html;
+        if (namespaceURI === SVG_NS && !/^<svg[\s>/]/i.test(trimmed)) {
+            template.innerHTML = `<svg xmlns="${SVG_NS}">${trimmed}</svg>`;
+            return (
+                template.content.firstElementChild?.firstChild ?? document.createTextNode(trimmed)
+            );
+        }
+        if (namespaceURI === MATHML_NS && !/^<math[\s>/]/i.test(trimmed)) {
+            template.innerHTML = `<math xmlns="${MATHML_NS}">${trimmed}</math>`;
+            return (
+                template.content.firstElementChild?.firstChild ?? document.createTextNode(trimmed)
+            );
+        }
+        template.innerHTML = trimmed;
         if (template.content.firstChild === null) {
-            return document.createTextNode(html);
+            return document.createTextNode(trimmed);
         }
         return template.content.firstChild;
     }

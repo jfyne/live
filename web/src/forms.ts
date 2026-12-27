@@ -1,154 +1,277 @@
-/**
- * A value of an existing input in a form.
- */
-interface inputState {
+type FormControl = HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
+
+interface FieldSnapshot {
+    el: FormControl;
     name: string;
+    type: string;
+    value: string;
+    checked: boolean;
+    selectedValues?: string[];
     focus: boolean;
-    value: any;
+    selectionStart: number | null;
+    selectionEnd: number | null;
+    selectionDirection: "forward" | "backward" | "none" | null;
 }
 
 /**
- * A value of a file input for validation.
+ * Metadata for a selected file input used for server-side validation.
  */
-interface fileInput {
+export interface FileInput {
     name: string;
     lastModified: number;
     size: number;
     type: string;
 }
 
+export type FormValue = string | string[] | FileInput | Record<string, FileInput[]>;
+export type FormValues = Record<string, FormValue>;
+
+function escapeAttrValue(value: string): string {
+    return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
+function readSelection(el: FormControl): {
+    selectionStart: number | null;
+    selectionEnd: number | null;
+    selectionDirection: "forward" | "backward" | "none" | null;
+} {
+    if (!(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement)) {
+        return { selectionStart: null, selectionEnd: null, selectionDirection: null };
+    }
+    try {
+        return {
+            selectionStart: el.selectionStart,
+            selectionEnd: el.selectionEnd,
+            selectionDirection: el.selectionDirection,
+        };
+    } catch {
+        return { selectionStart: null, selectionEnd: null, selectionDirection: null };
+    }
+}
+
+function restoreSelection(el: FormControl, snap: FieldSnapshot): void {
+    if (
+        !snap.focus ||
+        snap.selectionStart === null ||
+        snap.selectionEnd === null ||
+        !(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement)
+    ) {
+        return;
+    }
+    try {
+        el.setSelectionRange(
+            snap.selectionStart,
+            snap.selectionEnd,
+            snap.selectionDirection ?? undefined,
+        );
+    } catch {
+        // Ignore input types that disallow selection ranges (e.g. number, email).
+    }
+}
+
 /**
- * Form helper class.
+ * Instance-scoped form preservation and stateless serialization helpers.
  */
 export class Forms {
-    private static upKey = "uploads";
-
-    private static formState: { [id: string]: inputState[] } = {};
+    private static readonly upKey = "uploads";
+    private readonly state = new Map<string, FieldSnapshot[]>();
+    private readonly warnedForms = new WeakSet<HTMLFormElement>();
 
     /**
-     * When we are patching the DOM we need to save the state
-     * of any forms so that we don't lose input values or
-     * focus
+     * Clear any saved form snapshots.
      */
-    static dehydrate() {
-        const forms = document.querySelectorAll("form");
-        forms.forEach((f) => {
-            if (f.id === "") {
-                console.error(
-                    "form does not have an ID. DOM updates may be affected",
-                    f
-                );
-                return;
-            }
-
-            this.formState[f.id] = [];
-            new FormData(f).forEach((value: any, name: string) => {
-                const i = {
-                    name: name,
-                    value: value,
-                    focus:
-                        f.querySelector(`[name="${name}"]`) ==
-                        document.activeElement,
-                };
-                this.formState[f.id].push(i);
-            });
-        });
+    public reset(): void {
+        this.state.clear();
     }
 
     /**
-     * This sets the form backup to its original state.
+     * Save the state of all forms with IDs before patching the DOM.
      */
-    static hydrate() {
-        Object.keys(this.formState).map((formID) => {
-            const form = document.getElementById(formID);
-            if (form === null) {
-                delete this.formState[formID];
-                return;
+    public dehydrate(): void {
+        for (const form of document.querySelectorAll("form")) {
+            if (form.id === "") {
+                if (!this.warnedForms.has(form)) {
+                    this.warnedForms.add(form);
+                    console.error("form does not have an ID. DOM updates may be affected", form);
+                }
+                continue;
             }
 
-            const state = this.formState[formID];
-            state.map((i) => {
-                const input = form.querySelector(
-                    `[name="${i.name}"]`
-                ) as HTMLInputElement;
-                if (input === null) {
+            const entries: FieldSnapshot[] = [];
+            for (const el of Array.from(form.elements)) {
+                if (!(
+                    el instanceof HTMLInputElement ||
+                    el instanceof HTMLTextAreaElement ||
+                    el instanceof HTMLSelectElement
+                )) {
+                    continue;
+                }
+                if (el.name === "") {
+                    continue;
+                }
+                const sel = readSelection(el);
+                const snap: FieldSnapshot = {
+                    el,
+                    name: el.name,
+                    type: el instanceof HTMLInputElement ? el.type : el.tagName.toLowerCase(),
+                    value: el.value,
+                    checked: el instanceof HTMLInputElement ? el.checked : false,
+                    focus: el === document.activeElement,
+                    selectionStart: sel.selectionStart,
+                    selectionEnd: sel.selectionEnd,
+                    selectionDirection: sel.selectionDirection,
+                };
+                if (el instanceof HTMLSelectElement && el.multiple) {
+                    snap.selectedValues = Array.from(el.selectedOptions, (opt) => opt.value);
+                }
+                entries.push(snap);
+            }
+            this.state.set(form.id, entries);
+        }
+    }
+
+    /**
+     * Restore saved form state onto controls replaced during patching.
+     */
+    public hydrate(): void {
+        for (const [formID, snapshots] of this.state) {
+            const form = document.getElementById(formID);
+            if (!(form instanceof HTMLFormElement)) {
+                this.state.delete(formID);
+                continue;
+            }
+
+            const nameCounts = new Map<string, number>();
+            for (const snap of snapshots) {
+                const index = nameCounts.get(snap.name) ?? 0;
+                nameCounts.set(snap.name, index + 1);
+
+                // Skip controls that were not replaced by the patch.
+                if (snap.el.isConnected && form.contains(snap.el)) {
+                    continue;
+                }
+
+                const matches = Array.from(
+                    form.querySelectorAll<FormControl>(`[name="${escapeAttrValue(snap.name)}"]`),
+                );
+                if (matches.length === 0) {
+                    continue;
+                }
+
+                let target: FormControl | undefined;
+                if (snap.type === "checkbox" || snap.type === "radio") {
+                    target =
+                        matches.find(
+                            (m) =>
+                                m instanceof HTMLInputElement &&
+                                m.type === snap.type &&
+                                m.value === snap.value,
+                        ) ?? (matches.length === 1 ? matches[0] : undefined);
+                } else {
+                    target = matches[index] ?? matches[0];
+                }
+                if (!target) {
+                    continue;
+                }
+
+                if (target instanceof HTMLInputElement) {
+                    switch (target.type) {
+                        case "file":
+                            break;
+                        case "checkbox":
+                        case "radio":
+                            target.checked = snap.checked;
+                            if (snap.focus) {
+                                target.focus();
+                            }
+                            break;
+                        default:
+                            target.value = snap.value;
+                            if (snap.focus) {
+                                target.focus();
+                                restoreSelection(target, snap);
+                            }
+                            break;
+                    }
+                } else if (target instanceof HTMLSelectElement) {
+                    if (target.multiple && snap.selectedValues) {
+                        const selected = new Set(snap.selectedValues);
+                        for (const opt of target.options) {
+                            opt.selected = selected.has(opt.value);
+                        }
+                    } else {
+                        target.value = snap.value;
+                    }
+                    if (snap.focus) {
+                        target.focus();
+                    }
+                } else {
+                    target.value = snap.value;
+                    if (snap.focus) {
+                        target.focus();
+                        restoreSelection(target, snap);
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Serialize form inputs and file metadata into a plain object.
+     */
+    static serialize(form: HTMLFormElement): FormValues {
+        const values: FormValues = {};
+        const uploads: Record<string, FileInput[]> = {};
+        let hasUploads = false;
+        const formData = new FormData(form);
+
+        formData.forEach((value, key) => {
+            if (value instanceof File) {
+                if (value.name === "" && value.size === 0) {
                     return;
                 }
-                switch (input.type) {
-                    case "file":
-                        break;
-                    case "checkbox":
-                        if (i.value === "on" || i.value === input.value) {
-                            input.checked = true;
-                        }
-                        break;
-                    default:
-                        input.value = i.value;
-                        if (i.focus === true) {
-                            input.focus();
-                        }
-                        break;
+                const fi: FileInput = {
+                    name: value.name,
+                    type: value.type,
+                    size: value.size,
+                    lastModified: value.lastModified,
+                };
+                if (!Object.hasOwn(uploads, key)) {
+                    uploads[key] = [];
                 }
-            });
-        });
-    }
+                uploads[key].push(fi);
+                hasUploads = true;
+                return;
+            }
 
-    /**
-     * serialize form to values.
-     */
-    static serialize(form: HTMLFormElement): { [key: string]: string | number | fileInput } {
-        const values: { [key: string]: any } = {};
-        const formData = new FormData(form);
-        formData.forEach((value, key) => {
-            switch (true) {
-                case value instanceof File:
-                    const file = value as File;
-                    if (file.name === "" && file.size === 0) {
-                        break;
-                    }
-                    const fi = {
-                        name: file.name,
-                        type: file.type,
-                        size: file.size,
-                        lastModified: file.lastModified,
-                    }
-                    if (!Reflect.has(values, this.upKey)) {
-                        values[this.upKey] = {};
-                    }
-                    if (!Reflect.has(values[this.upKey], key)) {
-                        values[this.upKey][key] = [];
-                    }
-                    values[this.upKey][key].push(fi);
-                    break;
-                default:
-                    // If the key doesn't exist set it.
-                    if (!Reflect.has(values, key)) {
-                        values[key] = value;
-                        return;
-                    }
-                    // If it already exists that means this needs to become
-                    // an array.
-                    if (!Array.isArray(values[key])) {
-                        values[key] = [values[key]];
-                    }
-                    // Push the new value onto the array.
-                    values[key].push(value);
+            if (!Object.hasOwn(values, key)) {
+                values[key] = value;
+                return;
+            }
+            const existing = values[key];
+            if (Array.isArray(existing)) {
+                existing.push(value);
+            } else {
+                values[key] = [existing as string, value];
             }
         });
+
+        if (hasUploads) {
+            values[this.upKey] = uploads;
+        }
         return values;
     }
 
     /**
-     * does a form have files.
+     * Report whether a form contains at least one non-empty selected file.
      */
     static hasFiles(form: HTMLFormElement): boolean {
         const formData = new FormData(form);
-        let hasFiles = false;
-        formData.forEach((value) => {
+        for (const value of formData.values()) {
             if (value instanceof File && (value.name !== "" || value.size > 0)) {
-                hasFiles = true;
+                return true;
             }
-        });
-        return hasFiles;
+        }
+        return false;
     }
 }

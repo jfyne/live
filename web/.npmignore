@@ -1,5 +1,7 @@
 tsconfig.json
+tsconfig.test.json
+.oxfmtrc.json
+.oxlintrc.json
 build.go
-jest.config.js
 browser
 src

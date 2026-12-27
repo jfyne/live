@@ -80,8 +80,15 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - name: Install dependencies
         run: npm ci
+      - name: Check formatting
+        if: runner.os == 'Linux'
+        run: npm run format:check
+      - name: Lint
+        run: npm run lint
       - name: Build
         run: npm run build
+      - name: Build package
+        run: npm run prepublishOnly
       - name: Test
         run: npm test
         env:

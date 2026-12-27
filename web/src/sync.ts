@@ -7,10 +7,18 @@ export interface PatchEvent {
     HTML: string;
 }
 
+export const Noop = 0;
 export const Replace = 1;
 export const Append = 2;
 export const Prepend = 3;
 export const Sync = 4;
+
+export type PatchAction =
+    | typeof Noop
+    | typeof Replace
+    | typeof Append
+    | typeof Prepend
+    | typeof Sync;
 
 const anchorPrefix = "_l";
 
@@ -28,16 +36,18 @@ export function parsePage(html: string): Document {
  */
 export function currentPage(): Document {
     const page = parsePage(document.documentElement.outerHTML);
-    page.querySelectorAll("head *, body *").forEach((el) => {
+    for (const el of page.querySelectorAll("head *, body *")) {
         // Every element from the server has an anchor.
         if (anchor(el) === null) {
             el.remove();
-            return;
+            continue;
         }
-        el.getAttributeNames()
-            .filter((n) => n.startsWith("live-") && n.endsWith("-wired"))
-            .forEach((n) => el.removeAttribute(n));
-    });
+        for (const name of el.getAttributeNames()) {
+            if (name.startsWith("live-") && name.endsWith("-wired")) {
+                el.removeAttribute(name);
+            }
+        }
+    }
     return page;
 }
 
@@ -53,10 +63,7 @@ export function diffHead(from: Document, to: Document): PatchEvent[] {
  */
 export function diffPages(from: Document, to: Document): PatchEvent[] {
     // The html, head and body elements themselves can't be patched.
-    return [
-        ...diffHead(from, to),
-        ...diffChildren(from.body, to.body),
-    ];
+    return [...diffHead(from, to), ...diffChildren(from.body, to.body)];
 }
 
 /**
@@ -101,6 +108,10 @@ function diffChildren(from: Element, to: Element): PatchEvent[] {
     return output;
 }
 
+function isElement(n?: Node): boolean {
+    return n === undefined || n.nodeType === Node.ELEMENT_NODE;
+}
+
 /**
  * Text has no anchor, so it can only change along with its parent. It is
  * the same if the same text is at the same place between the elements.
@@ -108,7 +119,6 @@ function diffChildren(from: Element, to: Element): PatchEvent[] {
 function sameText(from: Element, to: Element): boolean {
     const a = Array.from(from.childNodes);
     const b = Array.from(to.childNodes);
-    const isElement = (n?: Node) => n === undefined || n.nodeType === Node.ELEMENT_NODE;
     for (let i = 0; i < Math.max(a.length, b.length); i++) {
         if (isElement(a[i]) && isElement(b[i])) {
             continue;
@@ -120,7 +130,7 @@ function sameText(from: Element, to: Element): boolean {
     return true;
 }
 
-function patch(target: Element, action: number, html: string): PatchEvent[] {
+function patch(target: Element, action: PatchAction, html: string): PatchEvent[] {
     const name = anchor(target);
     return name === null ? [] : [{ Anchor: name, Action: action, HTML: html }];
 }

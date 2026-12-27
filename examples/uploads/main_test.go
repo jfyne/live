@@ -39,6 +39,7 @@ func TestSafeFilename(t *testing.T) {
 		{"dotdot", "..", "", true},
 		{"empty", "", "", true},
 		{"slash only", "/", "", true},
+		{"backslash only", "\\", "", true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

@@ -11,7 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
+	"path"
 	"slices"
 	"strings"
 	"syscall"
@@ -50,7 +50,7 @@ func customError(u *live.Upload, err error) string {
 }
 
 func safeFilename(name string) (string, error) {
-	base := filepath.Base(strings.ReplaceAll(name, "\\", "/"))
+	base := path.Base(strings.ReplaceAll(name, "\\", "/"))
 	if base == "" || base == "." || base == ".." || base == "/" {
 		return "", fmt.Errorf("invalid upload filename %q", name)
 	}

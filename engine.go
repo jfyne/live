@@ -102,7 +102,10 @@ type engineGetSocket struct {
 
 type engineDeleteSocket struct {
 	Socket *Socket
-	resp   chan bool
+	// release frees the ID. Until then it stays in use, although the socket
+	// can no longer be found.
+	release bool
+	resp    chan bool
 }
 
 type engineIterateSockets struct {
@@ -114,10 +117,13 @@ func (e *Engine) operate(ctx context.Context) {
 		defer close(e.done)
 	}
 	socketMap := map[SocketID]*Socket{}
+	// IDs of sockets that are being deleted.
+	deleting := map[SocketID]int{}
 	for {
 		select {
 		case op := <-e.addSocketC:
-			if _, inUse := socketMap[op.Socket.ID()]; inUse && op.unique {
+			_, inUse := socketMap[op.Socket.ID()]
+			if op.unique && (inUse || deleting[op.Socket.ID()] > 0) {
 				op.resp <- false
 				continue
 			}
@@ -131,12 +137,21 @@ func (e *Engine) operate(ctx context.Context) {
 			}
 			op.resp <- s
 		case op := <-e.deleteSocketC:
-			if cur, ok := socketMap[op.Socket.ID()]; ok && cur == op.Socket {
-				delete(socketMap, op.Socket.ID())
+			id := op.Socket.ID()
+			if op.release {
+				if deleting[id] <= 1 {
+					delete(deleting, id)
+				} else {
+					deleting[id]--
+				}
 				op.resp <- true
-				continue
+			} else if cur, ok := socketMap[id]; ok && cur == op.Socket {
+				delete(socketMap, id)
+				deleting[id]++
+				op.resp <- true
+			} else {
+				op.resp <- false
 			}
-			op.resp <- false
 		case op := <-e.iterateSocketsC:
 			op.resp <- slices.Collect(maps.Values(socketMap))
 		case <-ctx.Done():
@@ -305,26 +320,36 @@ func (e *Engine) GetSocket(ID SocketID) (*Socket, error) {
 
 // DeleteSocket remove a socket from the engine.
 func (e *Engine) DeleteSocket(sock *Socket) {
-	op := engineDeleteSocket{
-		Socket: sock,
-		resp:   make(chan bool, 1),
+	removed := e.deleteSocket(sock, false)
+	if removed {
+		// Another connection may have the ID only when the state is gone, or it
+		// would lose its own.
+		defer e.deleteSocket(sock, true)
 	}
-	removed := false
-	select {
-	case e.deleteSocketC <- op:
-		select {
-		case removed = <-op.resp:
-		case <-e.done:
-		}
-	case <-e.done:
-	}
+	defer sock.deleteState(removed)
 	if e.Handler != nil && e.Handler.UnmountHandler != nil {
 		if err := e.Handler.UnmountHandler(sock); err != nil {
 			slog.Error("socket unmount error", "err", err)
 		}
 	}
-	if removed && e.socketStateStore != nil {
-		e.socketStateStore.Delete(sock.ID())
+}
+
+func (e *Engine) deleteSocket(sock *Socket, release bool) bool {
+	op := engineDeleteSocket{
+		Socket:  sock,
+		release: release,
+		resp:    make(chan bool, 1),
+	}
+	select {
+	case e.deleteSocketC <- op:
+	case <-e.done:
+		return false
+	}
+	select {
+	case ok := <-op.resp:
+		return ok
+	case <-e.done:
+		return false
 	}
 }
 
@@ -386,8 +411,8 @@ func (e *Engine) CallParams(ctx context.Context, sock *Socket, msg Event) error 
 // hasSocket check a socket is there error if it isn't connected or
 // doesn't exist.
 func (e *Engine) hasSocket(s *Socket) error {
-	_, err := e.GetSocket(s.ID())
-	if err != nil {
+	got, err := e.GetSocket(s.ID())
+	if err != nil || got != s {
 		return ErrNoSocket
 	}
 	return nil

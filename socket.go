@@ -61,6 +61,10 @@ type Socket struct {
 	selfChan chan socketSelfOp
 	done     chan struct{}
 
+	// stateMu guards the state of this socket in the store.
+	stateMu      sync.Mutex
+	stateDeleted bool
+
 	// backlog holds messages that don't fit in msgs.
 	backlog backlog
 }
@@ -235,6 +239,11 @@ func (s *Socket) ID() SocketID {
 // Assigns returns the data currently assigned to this
 // socket.
 func (s *Socket) Assigns() any {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.stateDeleted {
+		return nil
+	}
 	state, _ := s.engine.socketStateStore.Get(s.id)
 	return state.Data
 }
@@ -242,6 +251,11 @@ func (s *Socket) Assigns() any {
 // Assign sets data to this socket. This will happen automatically
 // if you return data from an `EventHander`.
 func (s *Socket) Assign(data any) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.stateDeleted {
+		return
+	}
 	state, _ := s.engine.socketStateStore.Get(s.id)
 	state.Data = data
 	ttl := disconnectedTTL
@@ -249,6 +263,21 @@ func (s *Socket) Assign(data any) {
 		ttl = infiniteTTL
 	}
 	s.engine.socketStateStore.Set(s.id, state, ttl)
+}
+
+// deleteState marks this socket deleted and, when remove is true, removes its
+// state from the store. The socket can't read or write state after that, as a
+// new connection may have its ID.
+func (s *Socket) deleteState(remove bool) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.stateDeleted {
+		return
+	}
+	s.stateDeleted = true
+	if remove && s.engine != nil && s.engine.socketStateStore != nil {
+		s.engine.socketStateStore.Delete(s.id)
+	}
 }
 
 // Connected returns if this socket is connected via the websocket.
@@ -426,6 +455,11 @@ func (s *Socket) latestRender() *html.Node {
 // saveRender keeps the page that was served over HTTP, so that the websocket
 // that follows can be sent what has changed since.
 func (s *Socket) saveRender(page []byte) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.stateDeleted {
+		return
+	}
 	state, _ := s.engine.socketStateStore.Get(s.id)
 	state.Render = page
 	s.engine.socketStateStore.Set(s.id, state, disconnectedTTL)
@@ -435,6 +469,11 @@ func (s *Socket) saveRender(page []byte) {
 // returns it. That works once: from then on the client has been sent updates,
 // and after a disconnect there is no telling which of them arrived.
 func (s *Socket) restoreRender() []byte {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.stateDeleted {
+		return nil
+	}
 	state, err := s.engine.socketStateStore.Get(s.id)
 	if err != nil || len(state.Render) == 0 {
 		return nil

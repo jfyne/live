@@ -3,7 +3,9 @@ package live
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"sync"
 	"testing"
@@ -105,6 +107,56 @@ func TestShutdownClosesServiceRestart(t *testing.T) {
 		srv.Close()
 		if status := websocket.CloseStatus(err); status != websocket.StatusServiceRestart {
 			t.Fatalf("run %d: close after shutdown = %v (status %d), want service restart", i, err, status)
+		}
+	}
+}
+
+// A deadline on the request (a handler in front ending connections now and
+// then) must close with StatusServiceRestart and send no error event. The
+// server is held writing an ack when the deadline lands, while one event
+// waits on the actor and another waits to reach it.
+func TestRequestDeadlineClosesServiceRestart(t *testing.T) {
+	for i := range 20 {
+		h := staticHandler()
+		h.HandleEvent("ping", func(context.Context, *Socket, Params) (any, error) { return nil, nil })
+		h.HandleEvent("wait", func(ctx context.Context, _ *Socket, _ Params) (any, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+		e := NewHttpHandler(t.Context(), h)
+		expired := make(chan struct{})
+		var expireOnce sync.Once
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ctx, cancel := context.WithTimeout(r.Context(), 300*time.Millisecond)
+			defer cancel()
+			context.AfterFunc(ctx, func() { expireOnce.Do(func() { close(expired) }) })
+			e.ServeHTTP(w, r.WithContext(ctx))
+		}))
+		l := &slowAckListener{Listener: srv.Listener, shutdown: expired, writing: make(chan struct{})}
+		srv.Listener = l
+		srv.Start()
+
+		conn, _ := connectPage(t, srv.URL, "", "")
+		writeRaw(t, conn, `{"t":"ping","i":1}`)
+		writeRaw(t, conn, `{"t":"wait","i":2}`)
+		writeRaw(t, conn, `{"t":"ping","i":3}`)
+		rctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		var err error
+		for {
+			var b []byte
+			_, b, err = conn.Read(rctx)
+			if err != nil {
+				break
+			}
+			var ev Event
+			if json.Unmarshal(b, &ev) == nil && ev.T == EventError {
+				t.Errorf("run %d: error event after a request deadline: %s", i, ev.Data)
+			}
+		}
+		cancel()
+		srv.Close()
+		if status := websocket.CloseStatus(err); status != websocket.StatusServiceRestart {
+			t.Fatalf("run %d: close after request deadline = %v (status %d), want service restart", i, err, status)
 		}
 	}
 }

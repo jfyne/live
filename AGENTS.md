@@ -6,7 +6,7 @@ Guidance for contributors and coding agents working on `github.com/jfyne/live`.
 
 | Path | Purpose |
 | --- | --- |
-| `/` (root) | Core Go module (`github.com/jfyne/live`, Go `1.25+`): engine, handlers, typed `View[S]`, sockets, rendering/diffing, pubsub, uploads |
+| `/` (root) | Core Go module (`github.com/jfyne/live`, Go `1.26+`): engine, handlers, typed `View[S]`, sockets, rendering/diffing, pubsub, uploads |
 | `page/` | Typed component API (`page.Component[S]`) with scoped events, child lifecycle, and `html/template` or `gomponents` composition |
 | `observer/` | Optional stdlib-only runtime & socket observer dashboard (`github.com/jfyne/live/observer`) built with `page.Component[S]` and `Engine.Snapshot()` |
 | `web/` | Companion npm package `@jfyne/live` (ESM TypeScript client, Node `22+`, 0 runtime dependencies) and embedded `web/browser/auto.js` bundle |
@@ -91,4 +91,4 @@ go generate web/build.go           # Rebuild embedded browser bundle via go gene
 
 - Keep `[embedmd]` blocks in `README.md` (`example_test.go`, `page/example_test.go`, `web/src/interop.ts`) and files in `docs/knowledge/` in sync when public APIs or tooling change.
 - Use Conventional Commits (`feat:`, `feat(scope):`, `fix:`, `fix(scope):`, `chore:`, `docs:`, `test:`).
-- CI (`.github/workflows/test.yaml`) runs on both Linux and Windows across Go `1.25.x`–`1.27.x` and Node `22.x`–`24.x`. Formatting checks (`gofmt`, `oxfmt --check`) run on Linux.
+- CI (`.github/workflows/test.yaml`) runs on both Linux and Windows across Go `1.26.x`–`1.27.x` and Node `22.x`–`24.x`. Formatting checks (`gofmt`, `oxfmt --check`) run on Linux.

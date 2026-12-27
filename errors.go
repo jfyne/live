@@ -21,3 +21,15 @@ var ErrNotImplemented = errors.New("not implemented")
 // cannot wait for space (for example when calling Self or Render from inside an
 // actor handler).
 var ErrMailboxFull = errors.New("socket mailbox full")
+
+// ErrUploadIncomplete returned for an upload whose content has not been
+// received completely.
+var ErrUploadIncomplete = errors.New("upload incomplete")
+
+// ErrUploadFailed returned for an upload the server could not stage, for
+// example because of a disk error. The details are logged, not sent.
+var ErrUploadFailed = errors.New("upload failed")
+
+// ErrUploadCancelled returned for an upload that was dropped before its content
+// was received completely.
+var ErrUploadCancelled = errors.New("upload cancelled")

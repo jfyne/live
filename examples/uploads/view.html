@@ -13,7 +13,6 @@
 <!-- Forms require an ID so that we can track changes in them -->
 <form id="test-form" live-change="validate" live-submit="save">
     <fieldset>
-        <input type="hidden" name="_psid" value="{{ $.Socket.ID }}">
         <label>
             <div>
             {{ if index .Uploads "photos" }}

@@ -1,4 +1,4 @@
-import { EventDispatch, LiveEvent } from "./event.ts";
+import { EventDispatch, EventUploadError, LiveEvent } from "./event.ts";
 import { Forms } from "./forms.ts";
 import {
     GetParams,
@@ -7,10 +7,9 @@ import {
     type ParamSender,
     type Params,
 } from "./params.ts";
+import type { Uploader } from "./upload.ts";
 
-export interface EventsTransport extends ParamSender {
-    url(protocol: string): string;
-}
+export type EventsTransport = ParamSender;
 
 interface DebounceEntry {
     timer?: ReturnType<typeof setTimeout>;
@@ -105,6 +104,11 @@ export class Events {
     private readonly signal: AbortSignal;
     private readonly isHydrating: () => boolean;
     private readonly limiter: Limiter;
+    private readonly uploader: Uploader | undefined;
+    // Forms whose files are being uploaded, so a second submit is ignored.
+    // Forms with an ID are also tracked by it, as a patch can replace them.
+    private readonly uploading = new WeakSet<HTMLFormElement>();
+    private readonly uploadingIDs = new Set<string>();
     private readonly wired = new WeakMap<Element, Set<string>>();
     private readonly pendingAcks = new WeakMap<Element, Set<string>>();
 
@@ -113,12 +117,14 @@ export class Events {
         dispatch: EventDispatch,
         signal: AbortSignal,
         isHydrating: () => boolean = () => false,
+        uploader?: Uploader,
     ) {
         this.transport = transport;
         this.dispatch = dispatch;
         this.signal = signal;
         this.isHydrating = isHydrating;
         this.limiter = new Limiter(signal);
+        this.uploader = uploader;
     }
 
     /**
@@ -275,29 +281,12 @@ export class Events {
                 "submit",
                 (e) => {
                     e.preventDefault();
+                    if (this.isUploading(form)) {
+                        return;
+                    }
                     const params = GetParams(form);
                     if (Forms.hasFiles(form)) {
-                        form.classList.add("live-submit-loading");
-                        void fetch(this.transport.url(window.location.protocol), {
-                            method: "POST",
-                            body: new FormData(form),
-                            signal: this.signal,
-                        })
-                            .then((res) => {
-                                if (!res.ok) {
-                                    form.classList.remove("live-submit-loading");
-                                    console.error("file upload failed", res.status, res.statusText);
-                                    return;
-                                }
-                                this.sendSubmit(form, params);
-                            })
-                            .catch((err) => {
-                                form.classList.remove("live-submit-loading");
-                                if (this.signal.aborted) {
-                                    return;
-                                }
-                                console.error("file upload failed", err);
-                            });
+                        this.uploadFiles(form, params);
                     } else {
                         this.sendSubmit(form, params);
                     }
@@ -341,6 +330,10 @@ export class Events {
     public rewire(): void {
         this.wireElements();
         this.dispatch.mountSubtree(document);
+        // A patch may have replaced a form whose files are uploading.
+        for (const id of this.uploadingIDs) {
+            document.getElementById(id)?.classList.add("live-submit-loading");
+        }
     }
 
     /**
@@ -461,15 +454,94 @@ export class Events {
         this.sendTracked(form, "live-change", new LiveEvent(t, values, LiveEvent.GetID()));
     }
 
+    private isUploading(form: HTMLFormElement): boolean {
+        return this.uploading.has(form) || (form.id !== "" && this.uploadingIDs.has(form.id));
+    }
+
+    /**
+     * Upload the files of a form over the websocket, then send its submit
+     * event with the values the form had when it was submitted. The submit is
+     * not sent when an upload fails: the form gets a live:uploaderror event,
+     * and the server renders the reason for a refused file into its uploads.
+     */
+    private uploadFiles(form: HTMLFormElement, params: Params): void {
+        const vals: Params = { ...params, ...Forms.serialize(form) };
+        const files = Forms.files(form);
+        const status = this.uploader?.status() ?? "unsupported";
+        if (this.uploader === undefined || status !== "ready") {
+            this.uploadFailed(
+                form,
+                new Error(
+                    status === "connecting"
+                        ? "connection not ready for upload"
+                        : "server does not accept uploads over the websocket",
+                ),
+            );
+            return;
+        }
+        const id = form.id;
+        // The form in the page now: a patch may have replaced it.
+        const current = (): HTMLFormElement => {
+            const el = id === "" ? null : document.getElementById(id);
+            return el instanceof HTMLFormElement ? el : form;
+        };
+        const finish = (): void => {
+            this.uploading.delete(form);
+            if (id !== "") {
+                this.uploadingIDs.delete(id);
+            }
+        };
+        this.uploading.add(form);
+        if (id !== "") {
+            this.uploadingIDs.add(id);
+        }
+        form.classList.add("live-submit-loading");
+        this.uploader
+            .upload(files, this.signal)
+            .then(
+                () => {
+                    finish();
+                    const target = current();
+                    if (target !== form) {
+                        form.classList.remove("live-submit-loading");
+                    }
+                    this.sendSubmitValues(target, vals);
+                },
+                (err: unknown) => {
+                    finish();
+                    const target = current();
+                    form.classList.remove("live-submit-loading");
+                    target.classList.remove("live-submit-loading");
+                    if (this.signal.aborted) {
+                        return;
+                    }
+                    this.uploadFailed(target, err);
+                },
+            )
+            .catch((err: unknown) => {
+                console.error("file upload submit failed", err);
+            });
+    }
+
+    private uploadFailed(form: HTMLFormElement, err: unknown): void {
+        console.error("file upload failed", err);
+        form.dispatchEvent(
+            new CustomEvent(EventUploadError, {
+                bubbles: true,
+                detail: { error: err instanceof Error ? err.message : String(err) },
+            }),
+        );
+    }
+
     private sendSubmit(form: HTMLFormElement, params: Params): void {
+        this.sendSubmitValues(form, { ...params, ...Forms.serialize(form) });
+    }
+
+    private sendSubmitValues(form: HTMLFormElement, vals: Params): void {
         const t = form.getAttribute("live-submit");
         if (t === null) {
             return;
         }
-        const vals: Params = {
-            ...params,
-            ...Forms.serialize(form),
-        };
         this.sendTracked(form, "live-submit", new LiveEvent(t, vals, LiveEvent.GetID()));
     }
 }

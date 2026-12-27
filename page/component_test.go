@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"html/template"
 	"io"
-	"mime/multipart"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -525,23 +524,18 @@ func TestChildLifecycleRollbackBroadcastAndComposition(t *testing.T) {
 	})
 
 	// Uploads propagate to nested child components.
-	var body strings.Builder
-	var buf []byte
-	{
-		var mb strings.Builder
-		mw := multipart.NewWriter(&mb)
-		fw, _ := mw.CreateFormFile("doc", "a.txt")
-		_, _ = io.WriteString(fw, "hello")
-		_ = mw.Close()
-		buf = []byte(mb.String())
-		body.WriteString(mw.FormDataContentType())
-	}
-	req := httptest.NewRequest(http.MethodPost, srv.URL+"/?_psid="+string(sockID), strings.NewReader(string(buf)))
-	req.RequestURI = ""
-	req.Header.Set("Content-Type", body.String())
-	if _, err := http.DefaultClient.Do(req); err != nil {
+	start, _ := json.Marshal(live.Event{T: "live:upload", Data: json.RawMessage(
+		`{"op":"start","files":[{"ref":1,"field":"doc","name":"a.txt","size":5}]}`)})
+	if err := conn.Write(t.Context(), websocket.MessageText, start); err != nil {
 		t.Fatal(err)
 	}
+	if err := conn.Write(t.Context(), websocket.MessageBinary, append([]byte{0, 0, 0, 1}, "hello"...)); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "upload staged", func() bool {
+		ups := sock.Uploads()["doc"]
+		return len(ups) == 1 && ups[0].Progress == 1
+	})
 	var childRendered strings.Builder
 	rc := &live.RenderContext{Socket: sock, Uploads: sock.Uploads()}
 	if err := childComp.render(&childRendered, rc); err != nil {

@@ -3,17 +3,14 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"image"
 	"image/png"
-	"io"
-	"mime/multipart"
-	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -22,8 +19,6 @@ import (
 
 	"github.com/jfyne/live"
 )
-
-var socketIDPattern = regexp.MustCompile(`<body[^>]* live-socket-id="([^"]+)"`)
 
 func TestSafeFilename(t *testing.T) {
 	tests := []struct {
@@ -77,34 +72,19 @@ func TestCustomError(t *testing.T) {
 	}
 }
 
-func TestUploadsEndToEnd(t *testing.T) {
-	ctx := t.Context()
-
+// TestUploadsOverWebsocket drives the upload protocol the browser client
+// speaks: a start event, binary chunks prefixed with the file's ref, then the
+// form's submit event.
+func TestUploadsOverWebsocket(t *testing.T) {
 	staticPath := t.TempDir()
-	mux, err := newMux(ctx, staticPath)
+	mux, err := newMux(t.Context(), staticPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
-	resp, err := http.Get(srv.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, err := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
-	m := socketIDPattern.FindStringSubmatch(string(body))
-	if m == nil {
-		t.Fatalf("missing live-socket-id in %s", body)
-	}
-	sockID := m[1]
-
-	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "?_psid=" + sockID
-	conn, _, err := websocket.Dial(t.Context(), wsURL, nil)
+	conn, _, err := websocket.Dial(t.Context(), "ws"+strings.TrimPrefix(srv.URL, "http")+"?_psid=ws-upload", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,64 +105,71 @@ func TestUploadsEndToEnd(t *testing.T) {
 		}
 		return ev
 	}
-
-	if ev := readEvent(); ev.T != live.EventConnect {
-		t.Fatalf("first event = %q, want %q", ev.T, live.EventConnect)
+	send := func(typ string, id int, data any) {
+		t.Helper()
+		d, _ := json.Marshal(data)
+		msg, _ := json.Marshal(live.Event{T: typ, ID: id, Data: d})
+		if err := conn.Write(t.Context(), websocket.MessageText, msg); err != nil {
+			t.Fatal(err)
+		}
 	}
-
-	// Ensure mount has completed before POSTing the file.
-	valPayload, _ := json.Marshal(map[string]any{})
-	valMsg, _ := json.Marshal(live.Event{T: validate, ID: 1, Data: valPayload})
-	if err := conn.Write(t.Context(), websocket.MessageText, valMsg); err != nil {
-		t.Fatal(err)
+	type reply struct {
+		Ref   uint32 `json:"ref"`
+		Bytes int64  `json:"bytes"`
+		Done  bool   `json:"done"`
+		Error string `json:"error"`
 	}
-	for {
-		ev := readEvent()
-		if ev.T == live.EventAck && ev.ID == 1 {
-			break
+	readReply := func() reply {
+		t.Helper()
+		for {
+			ev := readEvent()
+			if ev.T == "live:upload" {
+				var r reply
+				if err := json.Unmarshal(ev.Data, &r); err != nil {
+					t.Fatal(err)
+				}
+				return r
+			}
 		}
 	}
 
-	// Build a valid 1x1 PNG multipart upload.
+	connect := readEvent()
+	var cd struct {
+		Uploads struct {
+			Chunk int `json:"chunk"`
+		} `json:"uploads"`
+	}
+	if err := json.Unmarshal(connect.Data, &cd); err != nil || cd.Uploads.Chunk <= 0 {
+		t.Fatalf("connect data %s does not offer uploads", connect.Data)
+	}
+
 	var pngBuf bytes.Buffer
-	if err := png.Encode(&pngBuf, image.NewRGBA(image.Rect(0, 0, 1, 1))); err != nil {
+	if err := png.Encode(&pngBuf, image.NewRGBA(image.Rect(0, 0, 300, 300))); err != nil {
 		t.Fatal(err)
 	}
-	var mpBuf bytes.Buffer
-	mw := multipart.NewWriter(&mpBuf)
-	if err := mw.WriteField("_psid", sockID); err != nil {
-		t.Fatal(err)
-	}
-	part, err := mw.CreateFormFile("photos", "../../dot.png")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := part.Write(pngBuf.Bytes()); err != nil {
-		t.Fatal(err)
-	}
-	if err := mw.Close(); err != nil {
-		t.Fatal(err)
+	photo := pngBuf.Bytes()
+
+	send("live:upload", 0, map[string]any{"op": "start", "files": []map[string]any{
+		{"ref": 1, "field": "photos", "name": "../../ws.png", "size": len(photo), "type": "image/png"},
+	}})
+	for off := 0; off < len(photo); off += cd.Uploads.Chunk {
+		end := min(off+cd.Uploads.Chunk, len(photo))
+		frame := make([]byte, 4+end-off)
+		binary.BigEndian.PutUint32(frame, 1)
+		copy(frame[4:], photo[off:end])
+		if err := conn.Write(t.Context(), websocket.MessageBinary, frame); err != nil {
+			t.Fatal(err)
+		}
+		r := readReply()
+		if r.Error != "" {
+			t.Fatalf("upload refused: %s", r.Error)
+		}
+		if end == len(photo) && !r.Done {
+			t.Fatalf("last reply %+v, want done", r)
+		}
 	}
 
-	req, err := http.NewRequest(http.MethodPost, srv.URL+"?_psid="+sockID, &mpBuf)
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Header.Set("Content-Type", mw.FormDataContentType())
-	postResp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	postResp.Body.Close()
-	if postResp.StatusCode != http.StatusOK {
-		t.Fatalf("POST status = %d, want 200", postResp.StatusCode)
-	}
-
-	// Trigger save event to consume the staged upload.
-	saveMsg, _ := json.Marshal(live.Event{T: save, ID: 2})
-	if err := conn.Write(t.Context(), websocket.MessageText, saveMsg); err != nil {
-		t.Fatal(err)
-	}
+	send(save, 1, map[string]any{})
 	var html strings.Builder
 	for {
 		ev := readEvent()
@@ -195,15 +182,18 @@ func TestUploadsEndToEnd(t *testing.T) {
 				html.WriteString(p.HTML)
 			}
 		}
-		if ev.T == live.EventAck && ev.ID == 2 {
+		if ev.T == live.EventAck && ev.ID == 1 {
 			break
 		}
 	}
-
-	if !strings.Contains(html.String(), `/static/dot.png`) {
-		t.Errorf("save patch = %q, want /static/dot.png", html.String())
+	if !strings.Contains(html.String(), `/static/ws.png`) {
+		t.Errorf("save patch = %q, want /static/ws.png", html.String())
 	}
-	if _, err := os.Stat(filepath.Join(staticPath, "dot.png")); err != nil {
-		t.Errorf("expected sanitized upload inside staticPath: %v", err)
+	got, err := os.ReadFile(filepath.Join(staticPath, "ws.png"))
+	if err != nil {
+		t.Fatalf("expected sanitized upload inside staticPath: %v", err)
+	}
+	if !bytes.Equal(got, photo) {
+		t.Fatal("stored file does not match the upload")
 	}
 }

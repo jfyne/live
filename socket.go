@@ -258,9 +258,16 @@ type Socket struct {
 	msgs      chan Event
 	closeSlow func()
 
+	// uploadMu guards the upload fields below.
 	uploadMu      sync.Mutex
 	uploadConfigs []*UploadConfig
 	uploads       UploadContext
+	// uploadRefs holds the files being received over the websocket, by ref.
+	uploadRefs map[uint32]*wsUpload
+	// uploadsClosed is set once the socket is deleted, after which no file
+	// is staged.
+	uploadsClosed    bool
+	uploadLastRender time.Time
 
 	mailbox          actorMailbox
 	useActor         atomic.Bool
@@ -937,88 +944,6 @@ func (s *Socket) Redirect(u *url.URL) {
 		return
 	}
 	s.Send(EventRedirect, u.String())
-}
-
-// AllowUploads indicates that his socket should accept uploads.
-func (s *Socket) AllowUploads(config *UploadConfig) {
-	s.uploadMu.Lock()
-	defer s.uploadMu.Unlock()
-	s.uploadConfigs = append(s.uploadConfigs, config)
-}
-
-// UploadConfigs returns the configs for this socket.
-func (s *Socket) UploadConfigs() []*UploadConfig {
-	s.uploadMu.Lock()
-	defer s.uploadMu.Unlock()
-	out := make([]*UploadConfig, len(s.uploadConfigs))
-	copy(out, s.uploadConfigs)
-	return out
-}
-
-// Uploads returns the sockets uploads.
-func (s *Socket) Uploads() UploadContext {
-	s.uploadMu.Lock()
-	defer s.uploadMu.Unlock()
-	out := make(UploadContext, len(s.uploads))
-	for k, v := range s.uploads {
-		cp := make([]*Upload, len(v))
-		for i, u := range v {
-			if u == nil {
-				continue
-			}
-			clone := *u
-			clone.Errors = slices.Clone(u.Errors)
-			cp[i] = &clone
-		}
-		out[k] = cp
-	}
-	return out
-}
-
-// AssignUpload sets uploads to this socket.
-func (s *Socket) AssignUpload(config string, upload *Upload) {
-	s.uploadMu.Lock()
-	defer s.uploadMu.Unlock()
-	if s.uploads == nil {
-		s.uploads = map[string][]*Upload{}
-	}
-	if _, ok := s.uploads[config]; !ok {
-		s.uploads[config] = []*Upload{}
-	}
-	if upload.Name != "" {
-		for idx, u := range s.uploads[config] {
-			if u.Name == upload.Name {
-				s.uploads[config][idx] = upload
-				return
-			}
-		}
-	}
-	s.uploads[config] = append(s.uploads[config], upload)
-}
-
-// ClearUploads clears this sockets upload map.
-func (s *Socket) ClearUploads() {
-	s.uploadMu.Lock()
-	defer s.uploadMu.Unlock()
-	s.uploads = map[string][]*Upload{}
-}
-
-// ClearUpload clears a specific upload from this socket.
-func (s *Socket) ClearUpload(config string, upload *Upload) {
-	s.uploadMu.Lock()
-	defer s.uploadMu.Unlock()
-	if s.uploads == nil {
-		return
-	}
-	if _, ok := s.uploads[config]; !ok {
-		return
-	}
-	for idx, u := range s.uploads[config] {
-		if u == upload || (upload.Name != "" && u.Name == upload.Name) {
-			s.uploads[config] = slices.Delete(s.uploads[config], idx, idx+1)
-			return
-		}
-	}
 }
 
 // latestRender returns the last render result of this socket.

@@ -4,6 +4,7 @@ import { Forms } from "./forms.ts";
 import type { DOM, Hooks } from "./interop.ts";
 import { Patcher } from "./patch.ts";
 import { Socket, type SocketOptions } from "./socket.ts";
+import { Uploader } from "./upload.ts";
 
 /**
  * Instance-scoped Live client owning its WebSocket, DOM patcher, hook
@@ -72,10 +73,23 @@ export class Live {
                 onReconnected: () => {
                     dispatch.reconnected();
                 },
+                onUpload: (ev) => {
+                    uploader.handle(ev.data);
+                },
+                onConnectionLost: () => {
+                    uploader.connectionLost();
+                },
             },
             { ...this.socketOptions, signal: abort.signal },
         );
-        const events = new Events(socket, dispatch, abort.signal, () => forms.isHydrating());
+        const uploader = new Uploader(socket);
+        const events = new Events(
+            socket,
+            dispatch,
+            abort.signal,
+            () => forms.isHydrating(),
+            uploader,
+        );
 
         this.forms = forms;
         this.dispatch = dispatch;

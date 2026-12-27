@@ -308,6 +308,19 @@ export class Forms {
     }
 
     /**
+     * List the non-empty selected files of a form with their field names.
+     */
+    static files(form: HTMLFormElement): Array<{ field: string; file: File }> {
+        const out: Array<{ field: string; file: File }> = [];
+        new FormData(form).forEach((value, key) => {
+            if (value instanceof File && (value.name !== "" || value.size > 0)) {
+                out.push({ field: key, file: value });
+            }
+        });
+        return out;
+    }
+
+    /**
      * Report whether a form contains at least one non-empty selected file.
      */
     static hasFiles(form: HTMLFormElement): boolean {

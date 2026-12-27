@@ -33,7 +33,7 @@
 - **Render** (`render.go`, `diff.go`) - Parses HTML templates and computes minimal DOM patches
 - **State Store** (`socketstate.go`) - Pluggable storage with TTL-based garbage collection
 - **PubSub** (`pubsub.go`) - Pluggable broadcast mechanism for multi-instance deployments
-- **Uploads** (`upload.go`) - File upload handling with progress and validation
+- **Uploads** (`upload.go`, `upload_socket.go`, `upload_ws.go`, `upload_store.go`) - File uploads streamed over the page's websocket in acked binary chunks, with validation, sniffed content-type checks, throttled progress renders, and a pluggable `UploadStore` (local disk by default, or e.g. cloud storage) whose files are cleaned up on consume, replace, cancel, and disconnect
 - **Components** (`page/component.go`) - Reusable UI components with isolated state
 - **Introspection** (`stats.go`) - Read-only `Engine.Snapshot()` and `Socket.Snapshot()` telemetry safe to call from any goroutine, including inside event handlers
 - **Observer** (`observer/`) - Optional runtime & socket dashboard consuming `Engine.Snapshot()` and `Socket.Snapshot()`

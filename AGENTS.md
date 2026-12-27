@@ -8,6 +8,7 @@ Guidance for contributors and coding agents working on `github.com/jfyne/live`.
 | --- | --- |
 | `/` (root) | Core Go module (`github.com/jfyne/live`, Go `1.25+`): engine, handlers, typed `View[S]`, sockets, rendering/diffing, pubsub, uploads |
 | `page/` | Typed component API (`page.Component[S]`) with scoped events, child lifecycle, and `html/template` or `gomponents` composition |
+| `observer/` | Optional stdlib-only runtime & socket observer dashboard (`github.com/jfyne/live/observer`) built with `page.Component[S]` and `Engine.Snapshot()` |
 | `web/` | Companion npm package `@jfyne/live` (ESM TypeScript client, Node `22+`, 0 runtime dependencies) and embedded `web/browser/auto.js` bundle |
 | `examples/` | Separate Go module (`examples/go.mod`) containing runnable reference apps |
 | `docs/knowledge/` | Architecture, conventions, dependencies, tech stack, and workflow notes |
@@ -74,7 +75,7 @@ go generate web/build.go           # Rebuild embedded browser bundle via go gene
   - On same-hook replacement, clean up the old element's `handleEvent` subscriptions (`cleanupElement`) without firing `beforeDestroy`/`destroyed`, then call `updated()` and remount (`mounted()`) after `forms.hydrate()` and `wireElements()`.
   - Store one unique subscription entry per `handleEvent` registration so shared callbacks fire and unsubscribe independently.
   - Track mounted hooks and cleanups with `WeakSet`/`WeakMap`, and guard hook lookups with `Object.hasOwn`.
-- **WebSocket lifecycle (`src/socket.ts`):** Preserve exponential backoff with jitter (resetting on first `patch` or after `stableDelayMs`, not bare `open`), immediate retry on `window` `"online"`, stale-socket event guards (`this.conn !== conn`), malformed JSON handling, and flushing in-flight `trackedEvents` on `close` so `live-*-loading` classes do not stick.
+- **WebSocket lifecycle (`src/socket.ts`):** Preserve exponential backoff with jitter (resetting on first `patch` or after `stableDelayMs`, not bare `open`), immediate retry on `window` `"online"`, clean close (`1000`, `"pagehide"`) on `window` `"pagehide"` (cancelling timers and ignoring the stale close event), reconnect on `window` `"pageshow"` after `pagehide` or BFCache `persisted` restore, stale-socket event guards (`this.conn !== conn`), malformed JSON handling, and flushing in-flight `trackedEvents` on `close` so `live-*-loading` classes do not stick.
 - **Form preservation (`src/forms.ts`):** Match controls via `form.elements` (handling special names like `user[email]` and external `form="id"` inputs), skip untouched controls (`snap.el.isConnected && snap.el.form === form`) except user-selected radios (`checkedDirty && checked`), skip disabled controls during `dehydrate()` (including `<fieldset disabled>`, via `:disabled` + fieldset fallback) rather than `hydrate()`, skip non-editable inputs (`submit`, `button`, `reset`, `image`, `file`), restore checkboxes/radios only when user-dirty (`checked !== defaultChecked`), preserve caret selection (`selectionStart`/`selectionEnd`/`selectionDirection`), and expose `isHydrating()` during `hydrate()` so restored focus does not fire `live-focus`.
 - **Uploads (`src/events.ts`):** Use `fetch` with `AbortSignal`, apply `live-submit-loading` immediately, and remove it on non-OK responses or errors.
 

@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -91,6 +92,15 @@ type Engine struct {
 
 	acceptOptions    *websocket.AcceptOptions
 	socketStateStore SocketStateStore
+
+	// Lock-free aggregate telemetry read by Snapshot().
+	totalConnections atomic.Uint64
+	totalDisconnects atomic.Uint64
+	totalEvents      atomic.Uint64
+	totalSelfEvents  atomic.Uint64
+	totalRenders     atomic.Uint64
+	totalBroadcasts  atomic.Uint64
+	totalOverflows   atomic.Uint64
 }
 
 type engineAddSocket struct {
@@ -134,6 +144,7 @@ func (e *Engine) operate(ctx context.Context) {
 				continue
 			}
 			socketMap[op.Socket.ID()] = op.Socket
+			e.totalConnections.Add(1)
 			op.resp <- true
 		case op := <-e.getSocketC:
 			s, ok := socketMap[op.ID]
@@ -154,6 +165,7 @@ func (e *Engine) operate(ctx context.Context) {
 			} else if cur, ok := socketMap[id]; ok && cur == op.Socket {
 				delete(socketMap, id)
 				deleting[id]++
+				e.totalDisconnects.Add(1)
 				op.resp <- true
 			} else {
 				op.resp <- false
@@ -208,6 +220,7 @@ func (e *Engine) Broadcast(event string, data any) error {
 		}
 	}
 	e.BroadcastHandler(ctx, e, ev)
+	e.totalBroadcasts.Add(1)
 	return nil
 }
 
@@ -452,6 +465,9 @@ func (e *Engine) CallEvent(ctx context.Context, t string, sock *Socket, msg Even
 		return err
 	}
 	sock.Assign(data)
+	sock.eventsHandled.Add(1)
+	sock.lastActivityUnixNs.Store(time.Now().UnixNano())
+	e.totalEvents.Add(1)
 
 	return nil
 }
@@ -478,6 +494,9 @@ func (e *Engine) handleSelf(ctx context.Context, t string, sock *Socket, msg Eve
 		return fmt.Errorf("handler self event handler error [%s]: %w", t, err)
 	}
 	sock.Assign(data)
+	sock.selfHandled.Add(1)
+	sock.lastActivityUnixNs.Store(time.Now().UnixNano())
+	e.totalSelfEvents.Add(1)
 
 	return nil
 }

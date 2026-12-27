@@ -6,6 +6,7 @@
 |-----------|---------|
 | `/` (root) | Core framework implementation (engine, handlers, sockets, rendering) |
 | `/page` | Component API for reusable UI elements with lifecycle hooks |
+| `/observer` | Optional stdlib-only runtime & socket observer dashboard built with `page.Component[S]` |
 | `/web` | TypeScript/JavaScript client library for browser |
 | `/web/src` | TypeScript source (socket, events, DOM patching) |
 | `/web/dist` | Compiled JavaScript output |
@@ -34,3 +35,5 @@
 - **PubSub** (`pubsub.go`) - Pluggable broadcast mechanism for multi-instance deployments
 - **Uploads** (`upload.go`) - File upload handling with progress and validation
 - **Components** (`page/component.go`) - Reusable UI components with isolated state
+- **Introspection** (`stats.go`) - Lock-free `Engine.Snapshot()` and `Socket.Snapshot()` telemetry
+- **Observer** (`observer/`) - Optional runtime & socket dashboard consuming `Engine.Snapshot()` and `Socket.Snapshot()`

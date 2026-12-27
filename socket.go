@@ -237,6 +237,14 @@ func (m *actorMailbox) close() {
 	m.mu.Unlock()
 }
 
+func (m *actorMailbox) stats() (length, limit int) {
+	m.mu.Lock()
+	length = len(m.queue)
+	limit = m.limit
+	m.mu.Unlock()
+	return length, limit
+}
+
 // Socket describes a socket from the outside.
 type Socket struct {
 	id SocketID
@@ -278,6 +286,15 @@ type Socket struct {
 
 	// backlog holds messages that don't fit in msgs.
 	backlog backlog
+
+	// Lightweight read-only telemetry read by Snapshot().
+	connectedAt        time.Time
+	eventsHandled      atomic.Uint64
+	selfHandled        atomic.Uint64
+	renders            atomic.Uint64
+	messagesSent       atomic.Uint64
+	lastRenderNs       atomic.Int64
+	lastActivityUnixNs atomic.Int64
 }
 
 // Render executes the template, computes a diff against the previous render,
@@ -316,6 +333,7 @@ func (s *Socket) Render(ctx context.Context) error {
 }
 
 func (s *Socket) renderDirect(ctx context.Context) error {
+	start := time.Now()
 	s.renderMu.Lock()
 	defer s.renderMu.Unlock()
 	render, err := renderSocket(ctx, s.engine, s)
@@ -323,6 +341,13 @@ func (s *Socket) renderDirect(ctx context.Context) error {
 		return err
 	}
 	s.updateRender(render)
+	now := time.Now()
+	s.renders.Add(1)
+	s.lastRenderNs.Store(now.Sub(start).Nanoseconds())
+	s.lastActivityUnixNs.Store(now.UnixNano())
+	if s.engine != nil {
+		s.engine.totalRenders.Add(1)
+	}
 	return nil
 }
 
@@ -434,16 +459,19 @@ func socketIDFromReq(r *http.Request) (SocketID, error) {
 }
 
 func newSocket(e *Engine, withID SocketID) *Socket {
+	now := time.Now()
 	s := &Socket{
 		id:            withID,
 		engine:        e,
 		connected:     withID != "",
+		connectedAt:   now,
 		closeSlow:     func() {},
 		uploadConfigs: []*UploadConfig{},
 		msgs:          make(chan Event, maxMessageBufferSize),
 		mailbox:       actorMailbox{wake: make(chan struct{}, 1), limit: maxMailboxSize},
 		done:          make(chan struct{}),
 	}
+	s.lastActivityUnixNs.Store(now.UnixNano())
 	if withID == "" {
 		s.id = SocketID(NewID())
 	}
@@ -634,6 +662,9 @@ func (s *Socket) closeStatus() websocket.StatusCode {
 
 func (s *Socket) overflowActor() {
 	s.setActorCloseStatus(websocket.StatusPolicyViolation)
+	if s.engine != nil {
+		s.engine.totalOverflows.Add(1)
+	}
 	s.actorMu.Lock()
 	s.actorStopped = true
 	cancel := s.actorCancel
@@ -882,7 +913,12 @@ func (s *Socket) Send(event string, data any, options ...EventConfig) error {
 			return fmt.Errorf("could not configure event: %w", err)
 		}
 	}
+	s.messagesSent.Add(1)
+	s.lastActivityUnixNs.Store(time.Now().UnixNano())
 	if _, overflowed := s.backlog.send(s.msgs, msg); overflowed {
+		if s.engine != nil {
+			s.engine.totalOverflows.Add(1)
+		}
 		go s.closeSlow()
 	}
 	return nil

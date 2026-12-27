@@ -22,7 +22,8 @@ type MountHandler func(ctx context.Context, c *Socket) (any, error)
 
 // UnmountHandler the func that is called by a handler to report that a connection
 // is closed. This is called on websocket close. Can be used to track number of
-// connected users.
+// connected users. Teardown waits for any currently running actor task to
+// finish, so handlers should respect ctx.Done() for prompt disconnect/shutdown.
 type UnmountHandler func(c *Socket) error
 
 // RenderHandler the func that is called to render the current state of the
@@ -42,7 +43,8 @@ type EventHandler func(context.Context, *Socket, Params) (any, error)
 // SelfHandler a function to handle self events, returns the data that should
 // be set to the socket after handling. Because the returned value replaces any
 // concurrent Socket.Update calls, background goroutines should mutate state via
-// Socket.Self (or use View[S]).
+// Socket.Self (or use View[S]). Broadcast handlers run concurrently across
+// sockets and share the same payload, so payloads must be treated as read-only.
 type SelfHandler func(context.Context, *Socket, any) (any, error)
 
 // FallbackEventHandler handles client events when no exact HandleEvent handler matches.
@@ -122,7 +124,8 @@ func (h *Handler) HandleEvent(t string, handler EventHandler) {
 }
 
 // HandleSelf handles an event that comes from the server side socket. For example calling
-// h.Self(socket, msg) will be handled here.
+// h.Self(socket, msg) will be handled here. Broadcast payloads are shared
+// concurrently across sockets and must be treated as read-only.
 func (h *Handler) HandleSelf(t string, handler SelfHandler) {
 	h.mu.Lock()
 	h.selfHandlers[t] = handler

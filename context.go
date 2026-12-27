@@ -2,6 +2,7 @@ package live
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 )
 
@@ -12,30 +13,40 @@ const (
 	writerKey  contextKey = "context_writer"
 	// socketIDKey holds the socket ID a page sent in its URL.
 	socketIDKey contextKey = "context_socket_id"
-	// actorSocketKey marks execution running on the socket's actor goroutine.
-	actorSocketKey contextKey = "context_actor_socket"
+	// rawSelfDataKey carries the raw JSON bytes of Event.SelfData during a
+	// HandleSelf call so typed payload decoders preserve exact precision while
+	// classic handlers keep standard float64 JSON decoding.
+	rawSelfDataKey contextKey = "context_raw_self_data"
 )
 
-func contextWithActorSocket(ctx context.Context, s *Socket) context.Context {
-	return context.WithValue(ctx, actorSocketKey, s)
+func contextWithRawSelfData(ctx context.Context, raw json.RawMessage) context.Context {
+	if len(raw) == 0 {
+		return context.WithValue(ctx, rawSelfDataKey, nil)
+	}
+	return context.WithValue(ctx, rawSelfDataKey, raw)
 }
 
-func actorSocket(ctx context.Context) *Socket {
+func rawSelfDataFromContext(ctx context.Context) (json.RawMessage, bool) {
+	if ctx == nil {
+		return nil, false
+	}
+	raw, ok := ctx.Value(rawSelfDataKey).(json.RawMessage)
+	if !ok || len(raw) == 0 {
+		return nil, false
+	}
+	return raw, true
+}
+
+// WithoutRawSelfData returns ctx with any raw SelfData JSON bytes removed so
+// synchronous intra-actor dispatches do not inherit an outer event's payload.
+func WithoutRawSelfData(ctx context.Context) context.Context {
 	if ctx == nil {
 		return nil
 	}
-	s, _ := ctx.Value(actorSocketKey).(*Socket)
-	return s
-}
-
-// WithoutActorContext returns ctx with any socket actor marker removed so
-// background goroutines derived from a handler context are treated as external
-// callers by Socket.Self and Socket.Render.
-func WithoutActorContext(ctx context.Context) context.Context {
-	if ctx == nil || actorSocket(ctx) == nil {
+	if _, ok := rawSelfDataFromContext(ctx); !ok {
 		return ctx
 	}
-	return context.WithValue(ctx, actorSocketKey, nil)
+	return context.WithValue(ctx, rawSelfDataKey, nil)
 }
 
 // contextWithRequest embed the initiating request within the context.

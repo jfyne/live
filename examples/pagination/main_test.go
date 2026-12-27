@@ -45,6 +45,31 @@ func TestGetPageOfItems(t *testing.T) {
 	}
 }
 
+func TestListPaginationBounds(t *testing.T) {
+	tests := []struct {
+		name     string
+		l        list
+		wantNext bool
+		wantPage int
+	}{
+		{"first", list{Page: 0, TotalPages: 5}, true, 1},
+		{"last", list{Page: 4, TotalPages: 5}, false, 4},
+		{"empty", list{Page: 0, TotalPages: 0}, false, 0},
+		{"negative", list{Page: -1, TotalPages: 5}, false, 4},
+		{"max int", list{Page: math.MaxInt, TotalPages: 5}, false, 4},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.l.HasNext(); got != tc.wantNext {
+				t.Errorf("HasNext() = %v, want %v", got, tc.wantNext)
+			}
+			if got := tc.l.NextPage(); got != tc.wantPage {
+				t.Errorf("NextPage() = %d, want %d", got, tc.wantPage)
+			}
+		})
+	}
+}
+
 func TestPaginationGetAndPatchURL(t *testing.T) {
 	ctx := t.Context()
 

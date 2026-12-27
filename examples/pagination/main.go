@@ -37,7 +37,7 @@ func (l list) HasPrev() bool {
 }
 
 func (l list) HasNext() bool {
-	return l.Page+1 < l.TotalPages
+	return l.Page >= 0 && l.TotalPages > 0 && l.Page < l.TotalPages-1
 }
 
 func (l list) PrevPage() int {
@@ -48,6 +48,9 @@ func (l list) PrevPage() int {
 }
 
 func (l list) NextPage() int {
+	if !l.HasNext() {
+		return max(l.TotalPages-1, 0)
+	}
 	return l.Page + 1
 }
 

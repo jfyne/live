@@ -45,7 +45,7 @@ type Page struct {
 }
 
 func newPage(ctx context.Context, s *live.Socket) *Page {
-	pageCtx, cancel := context.WithCancel(live.WithoutActorContext(ctx))
+	pageCtx, cancel := context.WithCancel(ctx)
 	return &Page{
 		socket:     s,
 		ctx:        pageCtx,
@@ -112,12 +112,20 @@ func (p *Page) mountComponent(parentID string, comp AnyComponent) error {
 	p.goMu.Lock()
 	p.mountDepth++
 	p.goMu.Unlock()
+	succeeded := false
+	skipSelfUnmount := true
 	defer func() {
+		if !succeeded {
+			_ = p.unmountComponent(id, skipSelfUnmount)
+		}
 		p.goMu.Lock()
 		p.mountDepth--
 		shouldFlush := p.mountDepth == 0
+		if shouldFlush && !succeeded {
+			p.pendingGo = nil
+		}
 		p.goMu.Unlock()
-		if shouldFlush {
+		if shouldFlush && succeeded {
 			p.flushPendingGo()
 		}
 	}()
@@ -133,15 +141,15 @@ func (p *Page) mountComponent(parentID string, comp AnyComponent) error {
 	p.order = append(p.order, id)
 
 	if err := comp.mount(childCtx, p, parentID, cancel); err != nil {
-		_ = p.unmountComponent(id, true)
 		return err
 	}
+	skipSelfUnmount = false
 	if p.hasLastParams && !p.inParamsPass && comp.hasParams() {
 		if err := comp.dispatchParams(childCtx, p.lastParams); err != nil {
-			_ = p.unmountComponent(id, false)
 			return err
 		}
 	}
+	succeeded = true
 	return nil
 }
 
@@ -195,6 +203,7 @@ func (p *Page) unmountComponent(id string, skipSelfUnmount bool) error {
 		}
 	}
 	delete(p.components, id)
+	delete(p.paramsSeen, id)
 	p.order = slices.DeleteFunc(p.order, func(cid string) bool {
 		return cid == id
 	})
@@ -233,24 +242,19 @@ func (p *Page) dispatchEvent(ctx context.Context, rawEvent string, params live.P
 
 func (p *Page) dispatchSelf(ctx context.Context, rawEvent string, data any) error {
 	if compID, eventName, ok := strings.Cut(rawEvent, eventSeparator); ok {
-		if comp, exists := p.components[compID]; exists {
+		if comp, exists := p.components[compID]; exists && comp.hasSelf(eventName) {
 			return comp.dispatchSelf(ctx, eventName, data)
 		}
 	}
-	var matched bool
 	var errs []error
 	for _, id := range slices.Clone(p.order) {
 		comp, ok := p.components[id]
 		if !ok || !comp.hasBroadcast(rawEvent) {
 			continue
 		}
-		matched = true
 		if err := comp.dispatchBroadcast(ctx, rawEvent, data); err != nil {
 			errs = append(errs, err)
 		}
-	}
-	if !matched {
-		return fmt.Errorf("no self or broadcast handler for %q: %w", rawEvent, live.ErrNoEventHandler)
 	}
 	return errors.Join(errs...)
 }
@@ -294,7 +298,19 @@ func (p *Page) sendTo(ctx context.Context, targetID, event string, data any) err
 	if !ok {
 		return fmt.Errorf("target component %q: %w", targetID, ErrComponentNotMounted)
 	}
-	return comp.dispatchSelf(ctx, event, data)
+	return comp.dispatchSelf(live.WithoutRawSelfData(ctx), event, data)
+}
+
+func (p *Page) sendExact(ctx context.Context, target AnyComponent, event string, data any) error {
+	if target == nil {
+		return ErrComponentNotMounted
+	}
+	id := target.ID()
+	cur, ok := p.components[id]
+	if !ok || cur != target {
+		return fmt.Errorf("target component %q: %w", id, ErrComponentNotMounted)
+	}
+	return cur.dispatchSelf(live.WithoutRawSelfData(ctx), event, data)
 }
 
 func (p *Page) render(w io.Writer, rc *live.RenderContext) error {

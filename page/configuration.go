@@ -94,7 +94,7 @@ func WithRoot(construct RootConstructor) live.HandlerConfig {
 				}
 			}
 			p, ok := s.Assigns().(*Page)
-			if !ok || p == nil {
+			if !ok || p == nil || p.socket != s {
 				return nil
 			}
 			return p.Unmount()

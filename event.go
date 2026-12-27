@@ -1,8 +1,8 @@
 package live
 
 import (
-	"bytes"
 	"encoding/json"
+	"slices"
 )
 
 // EventConfig configures an event.
@@ -32,21 +32,35 @@ type Event struct {
 	T        string          `json:"t"`
 	ID       int             `json:"i,omitempty"`
 	Data     json.RawMessage `json:"d,omitempty"`
-	SelfData any             `json:"s,omitempty"`
+	SelfData    any             `json:"s,omitempty"`
+	rawSelfData json.RawMessage
 }
 
-// UnmarshalJSON decodes Event using json.Decoder.UseNumber so large integers
-// in SelfData preserve full precision as json.Number across JSON PubSub
-// transports while keeping string, bool, map, and slice values intact.
+// UnmarshalJSON keeps standard json.Unmarshal decoding for SelfData (so classic
+// handlers continue to see float64 for JSON numbers) while preserving the raw
+// JSON bytes for typed payload decoders.
 func (e *Event) UnmarshalJSON(b []byte) error {
-	type eventAlias Event
-	dec := json.NewDecoder(bytes.NewReader(b))
-	dec.UseNumber()
-	var alias eventAlias
-	if err := dec.Decode(&alias); err != nil {
+	type wireEvent struct {
+		T        string          `json:"t"`
+		ID       int             `json:"i,omitempty"`
+		Data     json.RawMessage `json:"d,omitempty"`
+		SelfData json.RawMessage `json:"s,omitempty"`
+	}
+	var w wireEvent
+	if err := json.Unmarshal(b, &w); err != nil {
 		return err
 	}
-	*e = Event(alias)
+	e.T = w.T
+	e.ID = w.ID
+	e.Data = w.Data
+	e.SelfData = nil
+	e.rawSelfData = nil
+	if len(w.SelfData) > 0 {
+		e.rawSelfData = slices.Clone(w.SelfData)
+		if err := json.Unmarshal(w.SelfData, &e.SelfData); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

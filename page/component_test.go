@@ -8,6 +8,7 @@ import (
 	"html/template"
 	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -795,13 +796,22 @@ func TestPageReviewRegressions(t *testing.T) {
 				)
 			}),
 		)
-		srv := httptest.NewServer(live.NewHttpHandler(rootCtx, h))
+		srv := httptest.NewUnstartedServer(live.NewHttpHandler(rootCtx, h))
+		srv.Config.BaseContext = func(net.Listener) context.Context { return rootCtx }
+		srv.Start()
 		defer srv.Close()
 
 		conn, _ := dialWS(t, srv.URL, "")
+		defer conn.CloseNow()
+		// Drain incoming frames like a browser so StatusGoingAway completes promptly.
+		go func() {
+			for {
+				if _, _, err := conn.Read(context.Background()); err != nil {
+					return
+				}
+			}
+		}()
 		rootCancel()
-		time.Sleep(20 * time.Millisecond)
-		_ = conn.Close(websocket.StatusNormalClosure, "bye")
 		waitFor(t, "WithUnmount on graceful shutdown", unmounted.Load)
 	})
 
@@ -945,6 +955,341 @@ func TestPageReviewRegressions(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 		if failedChildGo.Load() {
 			t.Fatal("child Go ran despite parent mount failure and rollback")
+		}
+	})
+
+	t.Run("plain goroutine capturing handler ctx gets ErrNotInActor on Send and NotifyParent", func(t *testing.T) {
+		errsCh := make(chan error, 2)
+		h := live.NewHandler(
+			WithRoot(func(_ context.Context, _ *live.Socket) (AnyComponent, error) {
+				var child *Component[string]
+				return New[string]("root",
+					WithMount(func(_ context.Context, c *Context[string]) (string, error) {
+						var err error
+						child, err = New[string]("child",
+							WithState("c"),
+							WithSelf("ev", func(_ context.Context, _ *Context[string], _ any) error {
+								t.Error("child self ran off actor")
+								return nil
+							}),
+							WithHTML[string](`<span>{{.State}}</span>`),
+						)
+						if err != nil {
+							return "", err
+						}
+						return "ok", c.Mount(child)
+					}),
+					WithEvent("spawn", func(hctx context.Context, c *Context[string], _ live.Params) error {
+						done := make(chan struct{})
+						go func() {
+							defer close(done)
+							errsCh <- c.Send(hctx, child, "ev", nil)
+							errsCh <- c.NotifyParent(hctx, "ev", nil)
+						}()
+						<-done
+						return nil
+					}),
+					WithHTML[string](`<html><body>{{.State}}</body></html>`),
+				)
+			}),
+		)
+		srv := httptest.NewServer(live.NewHttpHandler(t.Context(), h))
+		defer srv.Close()
+		conn, _ := dialWS(t, srv.URL, "")
+		sendAndWait(t, conn, 1, "root--spawn", nil)
+		for i := range 2 {
+			if err := <-errsCh; !errors.Is(err, ErrNotInActor) {
+				t.Fatalf("captured ctx op %d err = %v, want ErrNotInActor", i, err)
+			}
+		}
+	})
+
+	t.Run("failed WS constructor does not unmount GET page", func(t *testing.T) {
+		var unmounts atomic.Int32
+		h := live.NewHandler(
+			WithRoot(func(_ context.Context, s *live.Socket) (AnyComponent, error) {
+				if s != nil && s.Connected() {
+					return nil, errors.New("ws ctor fail")
+				}
+				return New[string]("root",
+					WithState("get"),
+					WithUnmount(func(*Context[string]) error {
+						unmounts.Add(1)
+						return nil
+					}),
+					WithHTML[string](`<html><body>{{.State}}</body></html>`),
+				)
+			}),
+		)
+		srv := httptest.NewServer(live.NewHttpHandler(t.Context(), h))
+		defer srv.Close()
+		resp, err := http.Get(srv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		m := testSocketIDRe.FindStringSubmatch(string(body))
+		if m == nil {
+			t.Fatalf("missing live-socket-id in %s", body)
+		}
+		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "?_psid=" + m[1]
+		conn, _, err := websocket.Dial(t.Context(), wsURL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.CloseNow()
+		rctx, rcancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer rcancel()
+		for {
+			if _, _, err := conn.Read(rctx); err != nil {
+				break
+			}
+		}
+		if unmounts.Load() != 0 {
+			t.Fatalf("GET page unmounted %d times on failed WS constructor, want 0", unmounts.Load())
+		}
+	})
+
+	t.Run("component replaced with same ID during WithParams receives params", func(t *testing.T) {
+		var replacementGot string
+		h := live.NewHandler(
+			WithRoot(func(_ context.Context, _ *live.Socket) (AnyComponent, error) {
+				replaced := false
+				return New[string]("root",
+					WithState("ok"),
+					WithMount(func(_ context.Context, c *Context[string]) (string, error) {
+						ch, err := New[string]("slot",
+							WithState("v1"),
+							WithParams(func(_ context.Context, cc *Context[string], p live.Params) error {
+								if !replaced {
+									replaced = true
+									if err := c.UnmountID("slot"); err != nil {
+										return err
+									}
+									next, err := New[string]("slot",
+										WithState("v2"),
+										WithParams(func(_ context.Context, nc *Context[string], np live.Params) error {
+											replacementGot = np.String("k")
+											nc.Set(replacementGot)
+											return nil
+										}),
+										WithHTML[string](`<span>{{.State}}</span>`),
+									)
+									if err != nil {
+										return err
+									}
+									return c.Mount(next)
+								}
+								return nil
+							}),
+							WithHTML[string](`<span>{{.State}}</span>`),
+						)
+						if err != nil {
+							return "", err
+						}
+						return "ok", c.Mount(ch)
+					}),
+					WithHTML[string](`<html><body>{{.State}}</body></html>`),
+				)
+			}),
+		)
+		srv := httptest.NewServer(live.NewHttpHandler(t.Context(), h))
+		defer srv.Close()
+		resp, err := http.Get(srv.URL + "/?k=replaced-val")
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if replacementGot != "replaced-val" {
+			t.Fatalf("replacement params = %q, want replaced-val", replacementGot)
+		}
+	})
+
+	t.Run("broadcast with double dash reaches subscriber and unsubscribed topic returns nil", func(t *testing.T) {
+		p := newPage(t.Context(), nil)
+		chatComp, err := New[string]("chat",
+			WithState("ok"),
+			WithBroadcastPayload("chat--general", func(_ context.Context, _ *Context[string], _ string) error {
+				return nil
+			}),
+			WithHTML[string](`<html><body>{{.State}}</body></html>`),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.mountComponent("", chatComp); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.dispatchSelf(t.Context(), "no--subscriber", "x"); err != nil {
+			t.Fatalf("unsubscribed broadcast returned error: %v", err)
+		}
+
+		got := make(chan string, 1)
+		h := live.NewHandler(
+			WithRoot(func(_ context.Context, _ *live.Socket) (AnyComponent, error) {
+				return New[string]("chat",
+					WithState("ok"),
+					WithBroadcastPayload("chat--general", func(_ context.Context, _ *Context[string], msg string) error {
+						got <- msg
+						return nil
+					}),
+					WithHTML[string](`<html><body>{{.State}}</body></html>`),
+				)
+			}),
+		)
+		e := live.NewHttpHandler(t.Context(), h)
+		srv := httptest.NewServer(e)
+		defer srv.Close()
+		conn, _ := dialWS(t, srv.URL, "")
+		defer conn.CloseNow()
+		if err := e.Broadcast("chat--general", "hello"); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case msg := <-got:
+			if msg != "hello" {
+				t.Fatalf("broadcast msg = %q, want hello", msg)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("chat--general broadcast not delivered")
+		}
+	})
+
+	t.Run("panicking mount discards deferred Go goroutines", func(t *testing.T) {
+		var childGoRan atomic.Bool
+		h := live.NewHandler(
+			WithRoot(func(_ context.Context, _ *live.Socket) (AnyComponent, error) {
+				return New[string]("root",
+					WithMount(func(_ context.Context, c *Context[string]) (string, error) {
+						ch, _ := New[string]("child",
+							WithMount(func(_ context.Context, cc *Context[string]) (string, error) {
+								cc.Go(func(context.Context) {
+									childGoRan.Store(true)
+								})
+								return "c", nil
+							}),
+							WithHTML[string](`<b>{{.State}}</b>`),
+						)
+						if err := c.Mount(ch); err != nil {
+							return "", err
+						}
+						if c.Connected() {
+							panic("mount panic")
+						}
+						return "get-ok", nil
+					}),
+					WithHTML[string](`<html><body>{{.State}}</body></html>`),
+				)
+			}),
+		)
+		srv := httptest.NewServer(live.NewHttpHandler(t.Context(), h))
+		defer srv.Close()
+		resp, err := http.Get(srv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		m := testSocketIDRe.FindStringSubmatch(string(body))
+		if m == nil {
+			t.Fatalf("missing live-socket-id in %s", body)
+		}
+		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "?_psid=" + m[1]
+		conn, _, err := websocket.Dial(t.Context(), wsURL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.CloseNow()
+		time.Sleep(50 * time.Millisecond)
+		if childGoRan.Load() {
+			t.Fatal("child Go ran despite panicking parent mount")
+		}
+	})
+
+	t.Run("Send checks pointer identity for replaced target", func(t *testing.T) {
+		var sendErr error
+		var replacementCalled atomic.Bool
+		h := live.NewHandler(
+			WithRoot(func(_ context.Context, _ *live.Socket) (AnyComponent, error) {
+				return New[string]("root",
+					WithMount(func(_ context.Context, c *Context[string]) (string, error) {
+						stale, _ := New[string]("slot", WithState("old"), WithHTML[string](`<b>{{.State}}</b>`))
+						if err := c.Mount(stale); err != nil {
+							return "", err
+						}
+						if err := c.Unmount(stale); err != nil {
+							return "", err
+						}
+						next, _ := New[string]("slot",
+							WithState("new"),
+							WithSelf("ping", func(_ context.Context, _ *Context[string], _ any) error {
+								replacementCalled.Store(true)
+								return nil
+							}),
+							WithHTML[string](`<b>{{.State}}</b>`),
+						)
+						if err := c.Mount(next); err != nil {
+							return "", err
+						}
+						sendErr = c.Send(context.Background(), stale, "ping", nil)
+						return "ok", nil
+					}),
+					WithHTML[string](`<html><body>{{.State}}</body></html>`),
+				)
+			}),
+		)
+		srv := httptest.NewServer(live.NewHttpHandler(t.Context(), h))
+		defer srv.Close()
+		resp, err := http.Get(srv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if !errors.Is(sendErr, ErrComponentNotMounted) {
+			t.Fatalf("Send(stale) err = %v, want ErrComponentNotMounted", sendErr)
+		}
+		if replacementCalled.Load() {
+			t.Fatal("Send(stale) delivered to replacement component")
+		}
+	})
+
+	t.Run("constructor nil mount and render errors return HTTP 500", func(t *testing.T) {
+		cases := []struct {
+			name string
+			ctor RootConstructor
+		}{
+			{"constructor error", func(context.Context, *live.Socket) (AnyComponent, error) {
+				return nil, errors.New("ctor boom")
+			}},
+			{"nil component", func(context.Context, *live.Socket) (AnyComponent, error) {
+				return nil, nil
+			}},
+			{"mount error", func(context.Context, *live.Socket) (AnyComponent, error) {
+				return New[string]("r",
+					WithMount(func(context.Context, *Context[string]) (string, error) {
+						return "", errors.New("mount boom")
+					}),
+					WithHTML[string](`<html><body>ok</body></html>`),
+				)
+			}},
+			{"render error", func(context.Context, *live.Socket) (AnyComponent, error) {
+				return New[string]("r",
+					WithRender(func(io.Writer, RenderContext[string]) error {
+						return errors.New("render boom")
+					}),
+				)
+			}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				e := live.NewHttpHandler(t.Context(), live.NewHandler(WithRoot(tc.ctor)))
+				rr := httptest.NewRecorder()
+				e.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/", nil))
+				if rr.Code != http.StatusInternalServerError {
+					t.Fatalf("%s status = %d, want 500 (body=%q)", tc.name, rr.Code, rr.Body.String())
+				}
+			})
 		}
 	})
 }

@@ -16,12 +16,17 @@ import (
 	"runtime/debug"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/coder/websocket"
 	"golang.org/x/net/html"
 	"golang.org/x/time/rate"
 )
+
+// disconnectDrainTimeout bounds how long _serveWS waits for already-received
+// client events to finish after the websocket read loop terminates.
+var disconnectDrainTimeout = 5 * time.Second
 
 // EngineConfig applies configuration to an engine.
 type EngineConfig func(e *Engine) error
@@ -191,7 +196,9 @@ func NewHttpHandler(ctx context.Context, h *Handler, configs ...EngineConfig) *E
 	return e
 }
 
-// Broadcast asynchronously enqueues a message to all sockets connected to this engine.
+// Broadcast asynchronously enqueues a message to all sockets connected to this
+// engine. Handlers across sockets run concurrently and receive the same data
+// value, so payloads must be treated as read-only.
 func (e *Engine) Broadcast(event string, data any) error {
 	ev := Event{T: event, SelfData: data}
 	ctx := context.Background()
@@ -354,13 +361,6 @@ func (e *Engine) DeleteSocket(sock *Socket) {
 	}
 }
 
-func assignIfChanged(s *Socket, data any) {
-	if _, keep := data.(keepStateType); keep {
-		return
-	}
-	s.Assign(data)
-}
-
 func (e *Engine) deleteSocket(sock *Socket, release bool) bool {
 	op := engineDeleteSocket{
 		Socket:  sock,
@@ -405,7 +405,7 @@ func (e *Engine) CallEvent(ctx context.Context, t string, sock *Socket, msg Even
 	if err != nil {
 		return err
 	}
-	assignIfChanged(sock, data)
+	sock.Assign(data)
 
 	return nil
 }
@@ -421,6 +421,7 @@ func (e *Engine) handleSelf(ctx context.Context, t string, sock *Socket, msg Eve
 		}
 	}
 
+	ctx = contextWithRawSelfData(ctx, msg.rawSelfData)
 	var data any
 	if fb != nil {
 		data, err = fb(ctx, sock, t, msg.SelfData)
@@ -430,7 +431,7 @@ func (e *Engine) handleSelf(ctx context.Context, t string, sock *Socket, msg Eve
 	if err != nil {
 		return fmt.Errorf("handler self event handler error [%s]: %w", t, err)
 	}
-	assignIfChanged(sock, data)
+	sock.Assign(data)
 
 	return nil
 }
@@ -447,7 +448,7 @@ func (e *Engine) CallParams(ctx context.Context, sock *Socket, msg Event) error 
 		if err != nil {
 			return fmt.Errorf("handler params handler error: %w", err)
 		}
-		assignIfChanged(sock, data)
+		sock.Assign(data)
 	}
 
 	return nil
@@ -680,7 +681,7 @@ func (e *Engine) get(ctx context.Context, w http.ResponseWriter, r *http.Request
 		e.Handler.ErrorHandler(getCtx, err)
 		return
 	}
-	assignIfChanged(sock, data)
+	sock.Assign(data)
 
 	// Handle any query parameters that are on the page.
 	for _, ph := range e.Handler.getParamsHandlers() {
@@ -689,7 +690,7 @@ func (e *Engine) get(ctx context.Context, w http.ResponseWriter, r *http.Request
 			e.Handler.ErrorHandler(getCtx, err)
 			return
 		}
-		assignIfChanged(sock, data)
+		sock.Assign(data)
 	}
 
 	// Render the HTML to display the page.
@@ -788,7 +789,7 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 			s.cancelActor()
 			return
 		}
-		assignIfChanged(s, assigns)
+		s.Assign(assigns)
 		s.flushPendingGo()
 
 		for _, ph := range e.Handler.getParamsHandlers() {
@@ -798,7 +799,7 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 				s.cancelActor()
 				return
 			}
-			assignIfChanged(s, data)
+			s.Assign(data)
 		}
 
 		if err := s.renderDirect(actorCtx); err != nil {
@@ -833,6 +834,13 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 	// Internal errors buffered so reader and processor can exit without blocking.
 	internalErrors := make(chan error, 2)
 
+	// Signaled once the websocket reader exits so already-received events drain
+	// before cancelling the socket actor.
+	readClosed := make(chan error, 1)
+
+	// Closed once the client event processor finishes draining incoming.
+	procDone := make(chan struct{})
+
 	// Event errors.
 	eventErrors := make(chan ErrorEvent)
 
@@ -842,6 +850,10 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 	// Decouple websocket reading from actor execution so client disconnects are
 	// observed even if a handler blocks on the actor.
 	incoming := make(chan []byte, maxMessageBufferSize)
+	var closeIncomingOnce sync.Once
+	closeIncoming := func() {
+		closeIncomingOnce.Do(func() { close(incoming) })
+	}
 
 	// Separate context for c.Read so parent ctx cancellation lets us send a
 	// StatusGoingAway close frame instead of coder/websocket aborting the TCP
@@ -868,11 +880,12 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 
 	// Read frames from the websocket connection without blocking on actor work.
 	go func() {
-		defer close(incoming)
+		defer closeIncoming()
 		for {
 			t, d, err := c.Read(readCtx)
 			if err != nil {
-				sendInternalErr(err)
+				closeIncoming()
+				readClosed <- err
 				return
 			}
 			switch t {
@@ -890,6 +903,7 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 
 	// Dispatch incoming client events sequentially to the socket's actor.
 	go func() {
+		defer close(procDone)
 		select {
 		case <-mounted:
 		case <-wsCtx.Done():
@@ -989,6 +1003,27 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 			}
 			if err := writeTimeout(ctx, time.Second*5, c, Event{T: EventError, Data: d}); err != nil {
 				return fmt.Errorf("writing to socket error: %w", err)
+			}
+		case readErr := <-readClosed:
+			timer := time.NewTimer(disconnectDrainTimeout)
+			defer timer.Stop()
+			for {
+				select {
+				case <-procDone:
+					return readErr
+				case <-eventErrors:
+				case err := <-internalErrors:
+					if err != nil {
+						return err
+					}
+				case <-sock.done:
+					return readErr
+				case <-ctx.Done():
+					c.Close(websocket.StatusGoingAway, "")
+					return nil
+				case <-timer.C:
+					return readErr
+				}
 			}
 		case err := <-internalErrors:
 			if err != nil {

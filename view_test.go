@@ -270,7 +270,7 @@ func TestViewReviewRegressions(t *testing.T) {
 	})
 
 	t.Run("Event JSON round-trip preserves int64 precision and scalar types", func(t *testing.T) {
-		roundTrip := func(t *testing.T, v any) any {
+		roundTrip := func(t *testing.T, v any) (context.Context, any) {
 			t.Helper()
 			b, err := json.Marshal(Event{T: "ev", SelfData: v})
 			if err != nil {
@@ -280,47 +280,199 @@ func TestViewReviewRegressions(t *testing.T) {
 			if err := json.Unmarshal(b, &out); err != nil {
 				t.Fatalf("unmarshal %T: %v", v, err)
 			}
-			return out.SelfData
+			return contextWithRawSelfData(t.Context(), out.rawSelfData), out.SelfData
 		}
 
 		type bigID struct {
 			ID int64 `json:"id"`
 		}
-		gotBig, err := DecodePayload[bigID](roundTrip(t, bigID{ID: 9007199254740993}))
+		cBig, vBig := roundTrip(t, bigID{ID: 9007199254740993})
+		gotBig, err := DecodePayloadContext[bigID](cBig, vBig)
 		if err != nil || gotBig.ID != 9007199254740993 {
 			t.Fatalf("bigID = (%+v, %v), want 9007199254740993", gotBig, err)
 		}
 
-		gotInt, err := DecodePayload[int](roundTrip(t, 42))
+		cInt, vInt := roundTrip(t, 42)
+		gotInt, err := DecodePayloadContext[int](cInt, vInt)
 		if err != nil || gotInt != 42 {
 			t.Fatalf("int = (%d, %v), want 42", gotInt, err)
 		}
 
-		gotInt64, err := DecodePayload[int64](roundTrip(t, int64(9007199254740993)))
+		cI64, vI64 := roundTrip(t, int64(9007199254740993))
+		gotInt64, err := DecodePayloadContext[int64](cI64, vI64)
 		if err != nil || gotInt64 != 9007199254740993 {
 			t.Fatalf("int64 = (%d, %v), want 9007199254740993", gotInt64, err)
 		}
 
 		now := time.Date(2026, 12, 27, 8, 0, 0, 123456000, time.UTC)
-		gotTime, err := DecodePayload[time.Time](roundTrip(t, now))
+		cTime, vTime := roundTrip(t, now)
+		gotTime, err := DecodePayloadContext[time.Time](cTime, vTime)
 		if err != nil || !gotTime.Equal(now) {
 			t.Fatalf("time.Time = (%v, %v), want %v", gotTime, err, now)
 		}
 
-		gotBytes, err := DecodePayload[[]byte](roundTrip(t, []byte("hello")))
+		cBytes, vBytes := roundTrip(t, []byte("hello"))
+		gotBytes, err := DecodePayloadContext[[]byte](cBytes, vBytes)
 		if err != nil || string(gotBytes) != "hello" {
 			t.Fatalf("[]byte = (%q, %v), want hello", gotBytes, err)
 		}
 
 		type roomID string
-		gotRoom, err := DecodePayload[roomID](roundTrip(t, roomID("lobby")))
+		cRoom, vRoom := roundTrip(t, roomID("lobby"))
+		gotRoom, err := DecodePayloadContext[roomID](cRoom, vRoom)
 		if err != nil || gotRoom != "lobby" {
 			t.Fatalf("roomID = (%q, %v), want lobby", gotRoom, err)
 		}
 
-		gotBool, err := DecodePayload[bool](roundTrip(t, true))
+		cBool, vBool := roundTrip(t, true)
+		gotBool, err := DecodePayloadContext[bool](cBool, vBool)
 		if err != nil || !gotBool {
 			t.Fatalf("bool = (%v, %v), want true", gotBool, err)
+		}
+	})
+
+	t.Run("classic HandleSelf keeps float64 while HandleSelfPayload preserves int64 and allows nil", func(t *testing.T) {
+		// Classic handler behind real Event JSON round-trip still gets float64.
+		classicH := staticHandler()
+		var gotClassic any
+		classicH.HandleSelf("num", func(_ context.Context, _ *Socket, d any) (any, error) {
+			gotClassic = d
+			return nil, nil
+		})
+		ctx := t.Context()
+		classicE := NewHttpHandler(ctx, classicH)
+		cs := NewSocket(ctx, classicE, "classic-num")
+		classicE.AddSocket(cs)
+
+		b, err := json.Marshal(Event{T: "num", SelfData: 42})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ev Event
+		if err := json.Unmarshal(b, &ev); err != nil {
+			t.Fatal(err)
+		}
+		if err := classicE.handleSelf(ctx, "num", cs, ev); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := gotClassic.(float64); !ok {
+			t.Fatalf("classic SelfData = %#v (%T), want float64", gotClassic, gotClassic)
+		}
+
+		// Typed HandleSelfPayload behind real Event JSON round-trip preserves int64 precision.
+		type bigID struct {
+			ID int64 `json:"id"`
+		}
+		v, err := NewView[int]()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var gotBig bigID
+		var gotDirect int64
+		var gotAny any = "unset"
+		initPtr := 1
+		gotPtr := &initPtr
+		var gotSlice = []int{1}
+		var gotMap = map[string]int{"a": 1}
+		HandleSelfPayload(v, "big", func(_ context.Context, _ *SocketOf[int], p bigID) error {
+			gotBig = p
+			return nil
+		})
+		HandleSelfPayload(v, "i64", func(_ context.Context, _ *SocketOf[int], p int64) error {
+			gotDirect = p
+			return nil
+		})
+		HandleSelfPayload(v, "any", func(_ context.Context, _ *SocketOf[int], p any) error {
+			gotAny = p
+			return nil
+		})
+		HandleSelfPayload(v, "ptr", func(_ context.Context, _ *SocketOf[int], p *int) error {
+			gotPtr = p
+			return nil
+		})
+		HandleSelfPayload(v, "slice", func(_ context.Context, _ *SocketOf[int], p []int) error {
+			gotSlice = p
+			return nil
+		})
+		HandleSelfPayload(v, "map", func(_ context.Context, _ *SocketOf[int], p map[string]int) error {
+			gotMap = p
+			return nil
+		})
+		HandleSelfPayload(v, "int", func(_ context.Context, _ *SocketOf[int], _ int) error {
+			return nil
+		})
+
+		ve := NewHttpHandler(ctx, v.Handler())
+		vs := NewSocket(ctx, ve, "typed-json")
+		ve.AddSocket(vs)
+
+		dispatchJSON := func(event string, val any) error {
+			raw, err := json.Marshal(Event{T: event, SelfData: val})
+			if err != nil {
+				return err
+			}
+			var decoded Event
+			if err := json.Unmarshal(raw, &decoded); err != nil {
+				return err
+			}
+			return ve.handleSelf(ctx, event, vs, decoded)
+		}
+
+		if err := dispatchJSON("big", bigID{ID: 9007199254740993}); err != nil || gotBig.ID != 9007199254740993 {
+			t.Fatalf("typed bigID = (%+v, %v), want 9007199254740993", gotBig, err)
+		}
+		if err := dispatchJSON("i64", int64(9007199254740993)); err != nil || gotDirect != 9007199254740993 {
+			t.Fatalf("typed int64 = (%d, %v), want 9007199254740993", gotDirect, err)
+		}
+		if err := ve.handleSelf(ctx, "any", vs, Event{T: "any", SelfData: nil}); err != nil || gotAny != nil {
+			t.Fatalf("typed nil any = (%v, %v), want (nil, nil)", gotAny, err)
+		}
+		if err := ve.handleSelf(ctx, "ptr", vs, Event{T: "ptr", SelfData: nil}); err != nil || gotPtr != nil {
+			t.Fatalf("typed nil ptr = (%v, %v), want (nil, nil)", gotPtr, err)
+		}
+		if err := ve.handleSelf(ctx, "slice", vs, Event{T: "slice", SelfData: nil}); err != nil || gotSlice != nil {
+			t.Fatalf("typed nil slice = (%v, %v), want (nil, nil)", gotSlice, err)
+		}
+		if err := ve.handleSelf(ctx, "map", vs, Event{T: "map", SelfData: nil}); err != nil || gotMap != nil {
+			t.Fatalf("typed nil map = (%v, %v), want (nil, nil)", gotMap, err)
+		}
+		if err := ve.handleSelf(ctx, "int", vs, Event{T: "int", SelfData: nil}); err == nil {
+			t.Fatal("expected error decoding nil into int")
+		}
+	})
+
+	t.Run("wrapping View Handler MountHandler and assigning result preserves state", func(t *testing.T) {
+		v, err := NewView[int](
+			WithViewMount(func(_ context.Context, s *SocketOf[int]) error {
+				s.Set(99)
+				return nil
+			}),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := v.Handler()
+		inner := h.MountHandler
+		h.MountHandler = func(ctx context.Context, s *Socket) (any, error) {
+			data, err := inner(ctx, s)
+			if err != nil {
+				return nil, err
+			}
+			s.Assign(data)
+			return data, nil
+		}
+		ctx := t.Context()
+		e := NewHttpHandler(ctx, h)
+		s := NewSocket(ctx, e, "wrap-mount")
+		e.AddSocket(s)
+		data, err := h.MountHandler(ctx, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.Assign(data)
+		so := &SocketOf[int]{Socket: s}
+		if !so.HasState() || so.State() != 99 {
+			t.Fatalf("wrapped MountHandler state = (%v, %v), want (true, 99)", so.HasState(), so.State())
 		}
 	})
 }

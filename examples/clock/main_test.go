@@ -81,11 +81,37 @@ func TestClockGetAndTick(t *testing.T) {
 		t.Fatalf("first event = %q, want %q", ev.T, live.EventConnect)
 	}
 
-	// Drive a Self event with a new time indirectly by verifying a tick event
-	// arrives (wait past a second boundary or confirm ticker sends without error
-	// via sending a manual Self after looking up the socket). Actually verify
-	// clean disconnect stops the ticker goroutine too.
-	time.Sleep(80 * time.Millisecond)
+	timePattern := regexp.MustCompile(`\b\d{2}:\d{2}:\d{2}\b`)
+	initialMatch := timePattern.FindString(string(body))
+	if initialMatch == "" {
+		t.Fatalf("missing initial HH:MM:SS in %s", body)
+	}
+
+	// Verify live ticks emit an EventPatch with a changed timestamp.
+	tickChanged := false
+	tickDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(tickDeadline) {
+		ev := readEvent()
+		if ev.T != live.EventPatch {
+			continue
+		}
+		var patches []live.Patch
+		if err := json.Unmarshal(ev.Data, &patches); err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range patches {
+			if m := timePattern.FindString(p.HTML); m != "" && m != initialMatch {
+				tickChanged = true
+				break
+			}
+		}
+		if tickChanged {
+			break
+		}
+	}
+	if !tickChanged {
+		t.Errorf("expected clock patch timestamp to advance from %q", initialMatch)
+	}
 	_ = conn.CloseNow()
 
 	deadline := time.Now().Add(2 * time.Second)

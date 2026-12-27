@@ -35,6 +35,9 @@ jobs:
         run: go vet ./...
       - name: Test root
         run: go test -race ./...
+      - name: Sync examples module
+        working-directory: ./examples
+        run: go mod tidy
       - name: Vet examples
         working-directory: ./examples
         run: go vet ./...

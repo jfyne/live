@@ -45,6 +45,7 @@ type AnyComponent interface {
 	dispatchBroadcast(ctx context.Context, topic string, data any) error
 	dispatchParams(ctx context.Context, params live.Params) error
 	hasBroadcast(topic string) bool
+	hasSelf(event string) bool
 	hasParams() bool
 	render(w io.Writer, rc *live.RenderContext) error
 	context() context.Context
@@ -229,6 +230,14 @@ func (c *Component[S]) hasBroadcast(topic string) bool {
 	return ok
 }
 
+func (c *Component[S]) hasSelf(event string) bool {
+	if c == nil {
+		return false
+	}
+	_, ok := c.selfs[event]
+	return ok
+}
+
 func (c *Component[S]) hasParams() bool {
 	return c != nil && len(c.paramsHandlers) > 0
 }
@@ -352,7 +361,7 @@ func WithSelf[S any](event string, fn func(ctx context.Context, c *Context[S], d
 }
 
 // WithSelfPayload registers a self handler that decodes payloads to P using
-// live.DecodePayload.
+// live.DecodePayloadContext.
 func WithSelfPayload[S any, P any](event string, fn func(ctx context.Context, c *Context[S], payload P) error) Option[S] {
 	return func(c *Component[S]) error {
 		if event == "" {
@@ -362,7 +371,7 @@ func WithSelfPayload[S any, P any](event string, fn func(ctx context.Context, c 
 			return fmt.Errorf("self handler for %q cannot be nil", event)
 		}
 		c.selfs[event] = func(ctx context.Context, cc *Context[S], data any) error {
-			payload, err := live.DecodePayload[P](data)
+			payload, err := live.DecodePayloadContext[P](ctx, data)
 			if err != nil {
 				return err
 			}
@@ -373,6 +382,8 @@ func WithSelfPayload[S any, P any](event string, fn func(ctx context.Context, c 
 }
 
 // WithBroadcast subscribes the component to an unscoped broadcast topic.
+// Broadcast payloads are shared concurrently across sockets and must be treated
+// as read-only.
 func WithBroadcast[S any](topic string, fn func(ctx context.Context, c *Context[S], data any) error) Option[S] {
 	return func(c *Component[S]) error {
 		if topic == "" {
@@ -387,7 +398,8 @@ func WithBroadcast[S any](topic string, fn func(ctx context.Context, c *Context[
 }
 
 // WithBroadcastPayload subscribes the component to an unscoped broadcast topic
-// and decodes payloads to P using live.DecodePayload.
+// and decodes payloads to P using live.DecodePayloadContext. Broadcast payloads
+// are shared concurrently across sockets and must be treated as read-only.
 func WithBroadcastPayload[S any, P any](topic string, fn func(ctx context.Context, c *Context[S], payload P) error) Option[S] {
 	return func(c *Component[S]) error {
 		if topic == "" {
@@ -397,7 +409,7 @@ func WithBroadcastPayload[S any, P any](topic string, fn func(ctx context.Contex
 			return fmt.Errorf("broadcast handler for %q cannot be nil", topic)
 		}
 		c.broadcasts[topic] = func(ctx context.Context, cc *Context[S], data any) error {
-			payload, err := live.DecodePayload[P](data)
+			payload, err := live.DecodePayloadContext[P](ctx, data)
 			if err != nil {
 				return err
 			}
@@ -544,12 +556,12 @@ func (c *Context[S]) currentPage() (*Page, string, error) {
 	return p, parentID, nil
 }
 
-func (c *Context[S]) requireActor(ctx context.Context) (*Page, string, error) {
+func (c *Context[S]) requireActor() (*Page, string, error) {
 	p, parentID, err := c.currentPage()
 	if err != nil {
 		return nil, "", err
 	}
-	if p.socket != nil && !p.socket.InActor(ctx) {
+	if p.socket != nil && !p.socket.InActor() {
 		return nil, "", ErrNotInActor
 	}
 	return p, parentID, nil
@@ -558,7 +570,7 @@ func (c *Context[S]) requireActor(ctx context.Context) (*Page, string, error) {
 // Mount mounts child as a descendant of this component. Must run on the socket
 // actor goroutine; returns ErrNotInActor otherwise.
 func (c *Context[S]) Mount(child AnyComponent) error {
-	p, _, err := c.requireActor(nil)
+	p, _, err := c.requireActor()
 	if err != nil {
 		return err
 	}
@@ -572,7 +584,7 @@ func (c *Context[S]) Unmount(child AnyComponent) error {
 	if child == nil {
 		return nil
 	}
-	p, _, err := c.requireActor(nil)
+	p, _, err := c.requireActor()
 	if err != nil {
 		return err
 	}
@@ -583,7 +595,7 @@ func (c *Context[S]) Unmount(child AnyComponent) error {
 // context. Must run on the socket actor goroutine; returns ErrNotInActor
 // otherwise.
 func (c *Context[S]) UnmountID(id string) error {
-	p, _, err := c.requireActor(nil)
+	p, _, err := c.requireActor()
 	if err != nil {
 		return err
 	}
@@ -623,21 +635,25 @@ func (c *Context[S]) Self(ctx context.Context, event string, data any) error {
 	return s.Self(ctx, c.Event(event), data)
 }
 
-// Send synchronously delivers event and data to target's WithSelf handler within
-// the same actor turn. Returns ErrNotInActor if called off the socket actor
-// (use Self from Context.Go).
+// Send synchronously delivers event and data to target's WithSelf handler
+// (matching pointer identity) within the same actor turn. Returns ErrNotInActor
+// if called off the socket actor (use Self from Context.Go).
 func (c *Context[S]) Send(ctx context.Context, target AnyComponent, event string, data any) error {
 	if target == nil {
 		return ErrComponentNotMounted
 	}
-	return c.SendID(ctx, target.ID(), event, data)
+	p, _, err := c.requireActor()
+	if err != nil {
+		return err
+	}
+	return p.sendExact(ctx, target, event, data)
 }
 
 // SendID synchronously delivers event and data to the mounted component with
 // targetID within the same actor turn. Returns ErrNotInActor if called off the
 // socket actor (use Self from Context.Go).
 func (c *Context[S]) SendID(ctx context.Context, targetID, event string, data any) error {
-	p, _, err := c.requireActor(ctx)
+	p, _, err := c.requireActor()
 	if err != nil {
 		return err
 	}
@@ -648,7 +664,7 @@ func (c *Context[S]) SendID(ctx context.Context, targetID, event string, data an
 // WithSelf handler within the same actor turn. Returns ErrNotInActor if called
 // off the socket actor (use Self from Context.Go).
 func (c *Context[S]) NotifyParent(ctx context.Context, event string, data any) error {
-	p, parentID, err := c.requireActor(ctx)
+	p, parentID, err := c.requireActor()
 	if err != nil {
 		return err
 	}
@@ -659,6 +675,8 @@ func (c *Context[S]) NotifyParent(ctx context.Context, event string, data any) e
 }
 
 // Broadcast publishes an unscoped topic message to all sockets on the engine.
+// Broadcast payloads are shared concurrently across sockets and must be treated
+// as read-only.
 func (c *Context[S]) Broadcast(topic string, data any) error {
 	s := c.Socket()
 	if s == nil {

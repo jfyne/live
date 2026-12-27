@@ -9,6 +9,7 @@ import (
 	"html/template"
 	"io"
 	"log/slog"
+	"reflect"
 )
 
 type keepStateType struct{}
@@ -234,7 +235,8 @@ func (v *View[S]) HandleEvent(event string, fn func(ctx context.Context, s *Sock
 	})
 }
 
-// HandleSelf registers a typed self/broadcast event handler.
+// HandleSelf registers a typed self/broadcast event handler. Broadcast payloads
+// are shared concurrently across sockets and must be treated as read-only.
 func (v *View[S]) HandleSelf(event string, fn func(ctx context.Context, s *SocketOf[S], data any) error) {
 	if fn == nil {
 		return
@@ -257,13 +259,14 @@ func (v *View[S]) HandleParams(fn func(ctx context.Context, s *SocketOf[S], p Pa
 }
 
 // HandleSelfPayload registers a self/broadcast handler that decodes the event
-// payload to P via DecodePayload.
+// payload to P via DecodePayloadContext. Broadcast payloads are shared
+// concurrently across sockets and must be treated as read-only.
 func HandleSelfPayload[S any, P any](v *View[S], event string, fn func(ctx context.Context, s *SocketOf[S], payload P) error) {
 	if v == nil || fn == nil {
 		return
 	}
 	v.HandleSelf(event, func(ctx context.Context, s *SocketOf[S], data any) error {
-		payload, err := DecodePayload[P](data)
+		payload, err := DecodePayloadContext[P](ctx, data)
 		if err != nil {
 			return err
 		}
@@ -271,16 +274,50 @@ func HandleSelfPayload[S any, P any](v *View[S], event string, fn func(ctx conte
 	})
 }
 
+// DecodePayloadContext converts data to P, preferring raw JSON SelfData bytes
+// carried in ctx (from Event.UnmarshalJSON) so large integers preserve exact
+// precision across JSON PubSub transports while classic handlers continue to
+// receive float64.
+func DecodePayloadContext[P any](ctx context.Context, data any) (P, error) {
+	if p, ok := data.(P); ok {
+		return p, nil
+	}
+	if raw, ok := rawSelfDataFromContext(ctx); ok {
+		if len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			return DecodePayload[P](nil)
+		}
+		return DecodePayload[P](raw)
+	}
+	return DecodePayload[P](data)
+}
+
+func isNilAssignable[P any]() bool {
+	t := reflect.TypeFor[P]()
+	if t == nil {
+		return true
+	}
+	switch t.Kind() {
+	case reflect.Interface, reflect.Pointer, reflect.Slice, reflect.Map, reflect.Func, reflect.Chan:
+		return true
+	default:
+		return false
+	}
+}
+
 // DecodePayload converts data to P using a direct type assertion fast path,
 // falling back to JSON round-tripping for json.RawMessage and JSON-decoded
 // values (map[string]any, []any, json.Number, string, float64, bool) produced
-// by JSON-based PubSub transports.
+// by JSON-based PubSub transports. Nil payloads decode to the zero value for
+// interface, pointer, slice, map, func, and chan types.
 func DecodePayload[P any](data any) (P, error) {
 	if p, ok := data.(P); ok {
 		return p, nil
 	}
 	var zero P
 	if data == nil {
+		if isNilAssignable[P]() {
+			return zero, nil
+		}
 		return zero, fmt.Errorf("expected payload of type %T, got <nil>", zero)
 	}
 	raw, ok := data.(json.RawMessage)

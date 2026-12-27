@@ -85,10 +85,7 @@ func curGoroutineID() uint64 {
 	return id
 }
 
-func inAnyActor(ctx context.Context) bool {
-	if actorSocket(ctx) != nil {
-		return true
-	}
+func inAnyActor() bool {
 	if activeActorsBusy.Load() == 0 {
 		return false
 	}
@@ -196,9 +193,23 @@ type Socket struct {
 // Render executes the template, computes a diff against the previous render,
 // sends any patches to the client, and updates the stored render tree.
 // It is safe for concurrent use.
+//
+// When called from another socket's actor goroutine, the render is queued
+// asynchronously to avoid cross-socket deadlocks. A handler must not wait
+// synchronously for a goroutine it spawned that calls Render on the same socket.
 func (s *Socket) Render(ctx context.Context) error {
-	if !s.useActor.Load() || s.inActor(ctx) {
+	if !s.useActor.Load() || s.onActorGoroutine() {
 		return s.renderDirect(ctx)
+	}
+	if inAnyActor() {
+		if !s.enqueueMailbox(func(aCtx context.Context) {
+			if err := s.renderDirect(aCtx); err != nil {
+				slog.Error("socket render error", "err", err)
+			}
+		}) {
+			return ErrNoSocket
+		}
+		return nil
 	}
 	var renderErr error
 	if err := s.do(ctx, func(aCtx context.Context) {
@@ -382,6 +393,9 @@ func (s *Socket) Assigns() any {
 // Assign sets data to this socket. This will happen automatically
 // if you return data from an `EventHander`.
 func (s *Socket) Assign(data any) {
+	if _, keep := data.(keepStateType); keep {
+		return
+	}
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	if s.stateDeleted {
@@ -495,27 +509,37 @@ func (s *Socket) onActorGoroutine() bool {
 	return gid != 0 && curGoroutineID() == gid
 }
 
-func (s *Socket) inActor(ctx context.Context) bool {
-	return actorSocket(ctx) == s || s.onActorGoroutine()
+func (s *Socket) inActor() bool {
+	return s.onActorGoroutine()
 }
 
 // InActor reports whether the caller is executing on this socket's actor
 // goroutine (or on a socket that does not run an actor loop, such as during an
-// HTTP GET render).
-func (s *Socket) InActor(ctx context.Context) bool {
+// HTTP GET render). It checks the calling goroutine ID rather than ctx.
+func (s *Socket) InActor() bool {
 	if s == nil {
 		return false
 	}
 	if !s.useActor.Load() || !s.connected {
 		return true
 	}
-	return s.inActor(ctx)
+	return s.onActorGoroutine()
 }
 
 func (s *Socket) enqueueMailbox(fn func(context.Context)) bool {
 	ok, overflowed := s.mailbox.enqueue(fn)
 	if overflowed {
-		s.cancelActor()
+		s.actorMu.Lock()
+		s.actorStopped = true
+		cancel := s.actorCancel
+		started := s.actorStarted.Load()
+		s.actorMu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		if !started {
+			s.closeDone()
+		}
 		go s.closeSlow()
 	}
 	return ok
@@ -588,7 +612,7 @@ func (s *Socket) stopActor() {
 }
 
 func (s *Socket) do(ctx context.Context, fn func(context.Context)) error {
-	if s.inActor(ctx) || !s.useActor.Load() {
+	if s.inActor() || !s.useActor.Load() {
 		fn(ctx)
 		return nil
 	}
@@ -647,11 +671,12 @@ func (s *Socket) enqueueAsync(fn func(context.Context)) bool {
 // Self sends an event to this socket itself. Will be handled in the
 // handlers HandleSelf function.
 //
-// Handlers should pass on their own ctx. When called from inside any socket's
-// actor goroutine (for example inside an event, params, or self handler), the
-// event is queued asynchronously so neither same-socket nor cross-socket calls
-// can deadlock. External callers wait until the event has been processed or
-// ctx/socket ends.
+// When called from inside any socket's actor goroutine (for example inside an
+// event, params, or self handler), the event is queued asynchronously so
+// neither same-socket nor cross-socket calls can deadlock. External callers
+// (including goroutines started from a handler that reuse its ctx) wait until
+// the event has been processed or ctx/socket ends. A handler must not wait
+// synchronously for a goroutine it spawned that calls Self on the same socket.
 func (s *Socket) Self(ctx context.Context, event string, data any) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -666,7 +691,7 @@ func (s *Socket) Self(ctx context.Context, event string, data any) error {
 		s.engine.self(ctx, s, msg)
 		return nil
 	}
-	if s.inActor(ctx) || inAnyActor(ctx) {
+	if s.inActor() || inAnyActor() {
 		if !s.enqueueMailbox(func(aCtx context.Context) {
 			s.engine.self(aCtx, s, msg)
 		}) {
@@ -680,6 +705,10 @@ func (s *Socket) Self(ctx context.Context, event string, data any) error {
 }
 
 func (s *Socket) operate(ctx context.Context) {
+	// Register closeDone before actorGID/activeActorGIDs cleanup so LIFO defer
+	// order always clears the actor ID before waiters on s.done wake up.
+	defer s.closeDone()
+	defer s.mailbox.close()
 	gid := curGoroutineID()
 	s.actorGID.Store(gid)
 	if gid != 0 {
@@ -687,9 +716,6 @@ func (s *Socket) operate(ctx context.Context) {
 		defer activeActorGIDs.Delete(gid)
 	}
 	defer s.actorGID.Store(0)
-	defer s.closeDone()
-	defer s.mailbox.close()
-	actorCtx := contextWithActorSocket(ctx, s)
 	for {
 		for {
 			if ctx.Err() != nil {
@@ -699,7 +725,7 @@ func (s *Socket) operate(ctx context.Context) {
 			if !ok {
 				break
 			}
-			s.runTask(actorCtx, fn)
+			s.runTask(ctx, fn)
 		}
 		select {
 		case <-s.mailbox.wake:
@@ -724,6 +750,8 @@ func (s *Socket) runTask(actorCtx context.Context, fn func(context.Context)) {
 }
 
 // Broadcast asynchronously sends an event to all sockets on this same engine.
+// Broadcast handlers run concurrently across sockets and share data, so
+// payloads must be treated as read-only.
 func (s *Socket) Broadcast(event string, data any) error {
 	return s.engine.Broadcast(event, data)
 }

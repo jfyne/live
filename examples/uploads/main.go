@@ -54,7 +54,11 @@ func safeFilename(name string) (string, error) {
 	if base == "" || base == "." || base == ".." || base == "/" {
 		return "", fmt.Errorf("invalid upload filename %q", name)
 	}
-	return base, nil
+	stem := strings.TrimSuffix(base, path.Ext(base))
+	if stem == "" || stem == "." || stem == ".." {
+		return "", fmt.Errorf("invalid upload filename %q", name)
+	}
+	return stem + ".png", nil
 }
 
 func newHandler(staticPath string) (*live.Handler, error) {

@@ -33,6 +33,10 @@ func TestSafeFilename(t *testing.T) {
 		wantErr bool
 	}{
 		{"plain", "photo.png", "photo.png", false},
+		{"uppercase ext", "photo.PNG", "photo.png", false},
+		{"html ext replaced", "x.html", "x.png", false},
+		{"no ext", "photo", "photo.png", false},
+		{"ext only", ".html", "", true},
 		{"unix traversal", "../../evil.png", "evil.png", false},
 		{"windows traversal", `..\..\evil.png`, "evil.png", false},
 		{"dot", ".", "", true},

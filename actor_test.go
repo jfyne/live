@@ -517,12 +517,7 @@ func TestActorReviewRegressions(t *testing.T) {
 		e.BroadcastLimiter = nil
 
 		badMount, _ := connectPage(t, url, "?"+cookieSocketID+"=panic-mount", "")
-		rctx, rcancel := context.WithTimeout(t.Context(), 2*time.Second)
-		_, _, err := badMount.Read(rctx)
-		rcancel()
-		if err == nil {
-			t.Fatal("expected panicking mount socket to close")
-		}
+		requireWSClosed(t, badMount, 2*time.Second)
 
 		badEvent, _ := connectPage(t, url, "?"+cookieSocketID+"=panic-event", "")
 		readPatches(t, badEvent)
@@ -530,19 +525,7 @@ func TestActorReviewRegressions(t *testing.T) {
 		if err := badEvent.Write(t.Context(), websocket.MessageText, msg); err != nil {
 			t.Fatal(err)
 		}
-		rctx2, rcancel2 := context.WithTimeout(t.Context(), 2*time.Second)
-		defer rcancel2()
-		closed := false
-		for {
-			_, _, err = badEvent.Read(rctx2)
-			if err != nil {
-				closed = true
-				break
-			}
-		}
-		if !closed {
-			t.Fatal("expected panicking event socket to close")
-		}
+		requireWSClosed(t, badEvent, 2*time.Second)
 
 		badBcast, _ := connectPage(t, url, "?"+cookieSocketID+"=panic-bcast", "")
 		good, goodData := connectPage(t, url, "?"+cookieSocketID+"=good-sock", "")
@@ -558,19 +541,7 @@ func TestActorReviewRegressions(t *testing.T) {
 		waitFor(t, "good socket survived broadcast panic", func() bool {
 			return goodSock.Assigns() == "survived"
 		})
-		rctx3, rcancel3 := context.WithTimeout(t.Context(), 2*time.Second)
-		defer rcancel3()
-		bcastClosed := false
-		for {
-			_, _, err = badBcast.Read(rctx3)
-			if err != nil {
-				bcastClosed = true
-				break
-			}
-		}
-		if !bcastClosed {
-			t.Fatal("expected panicking broadcast socket to close")
-		}
+		requireWSClosed(t, badBcast, 2*time.Second)
 		waitFor(t, "bad broadcast socket dropped", func() bool {
 			_, err := e.GetSocket("panic-bcast")
 			return errors.Is(err, ErrNoSocket)
@@ -705,12 +676,7 @@ func TestActorReviewRegressions(t *testing.T) {
 
 		msg, _ := json.Marshal(Event{T: "noop", ID: 1})
 		_ = conn.Write(t.Context(), websocket.MessageText, msg)
-		rctx, rcancel := context.WithTimeout(t.Context(), 2*time.Second)
-		defer rcancel()
-		_, _, err = conn.Read(rctx)
-		if err == nil {
-			t.Fatal("expected websocket to close after external DeleteSocket")
-		}
+		requireWSClosed(t, conn, 2*time.Second)
 	})
 
 	t.Run("mailbox overflow cancels actor and triggers closeSlow", func(t *testing.T) {
@@ -799,6 +765,279 @@ func TestActorReviewRegressions(t *testing.T) {
 			t.Fatalf("mounts = %d, unmounts = %d; want equal", mounts.Load(), unmounts.Load())
 		}
 	})
+
+	t.Run("disconnect drains already-received events without cancelling handler ctx", func(t *testing.T) {
+		var handled, canceled atomic.Int32
+		var unmounted atomic.Bool
+		h := staticHandler()
+		h.HandleEvent("work", func(ctx context.Context, s *Socket, _ Params) (any, error) {
+			time.Sleep(20 * time.Millisecond)
+			if ctx.Err() != nil {
+				canceled.Add(1)
+			}
+			handled.Add(1)
+			return s.Assigns(), nil
+		})
+		h.HandleUnmount(func(*Socket) error {
+			unmounted.Store(true)
+			return nil
+		})
+
+		_, url := newIDTestServer(t, h)
+		conn, _ := connectPage(t, url, "", "")
+		readPatches(t, conn)
+		for i := range 5 {
+			msg, _ := json.Marshal(Event{T: "work", ID: i + 1})
+			if err := conn.Write(t.Context(), websocket.MessageText, msg); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_ = conn.Close(websocket.StatusNormalClosure, "bye")
+		waitFor(t, "disconnect drained all queued events and unmounted", func() bool {
+			return unmounted.Load()
+		})
+		if handled.Load() != 5 || canceled.Load() != 0 {
+			t.Fatalf("handled=%d canceled=%d, want handled=5 canceled=0", handled.Load(), canceled.Load())
+		}
+	})
+
+	t.Run("stuck handler on disconnect stops after drain timeout", func(t *testing.T) {
+		prev := disconnectDrainTimeout
+		disconnectDrainTimeout = 100 * time.Millisecond
+		t.Cleanup(func() { disconnectDrainTimeout = prev })
+
+		started := make(chan struct{})
+		canceled := make(chan struct{})
+		var unmounted atomic.Bool
+
+		h := staticHandler()
+		h.HandleEvent("hang", func(ctx context.Context, s *Socket, _ Params) (any, error) {
+			close(started)
+			<-ctx.Done()
+			close(canceled)
+			return s.Assigns(), nil
+		})
+		h.HandleUnmount(func(*Socket) error {
+			unmounted.Store(true)
+			return nil
+		})
+		_, url := newIDTestServer(t, h)
+		conn, _ := connectPage(t, url, "", "")
+		readPatches(t, conn)
+		msg, _ := json.Marshal(Event{T: "hang", ID: 1})
+		if err := conn.Write(t.Context(), websocket.MessageText, msg); err != nil {
+			t.Fatal(err)
+		}
+		<-started
+		_ = conn.Close(websocket.StatusNormalClosure, "bye")
+		select {
+		case <-canceled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("stuck handler ctx was not cancelled after drain timeout")
+		}
+		waitFor(t, "unmounted after drain timeout", unmounted.Load)
+	})
+
+	t.Run("mount goroutine calling Self with mount ctx waits for backpressure", func(t *testing.T) {
+		var handled, selfErrs atomic.Int32
+		done := make(chan struct{})
+		h := staticHandler()
+		h.MountHandler = func(mctx context.Context, s *Socket) (any, error) {
+			if s.Connected() {
+				s.mailbox.mu.Lock()
+				s.mailbox.limit = 4
+				s.mailbox.mu.Unlock()
+				go func() {
+					defer close(done)
+					for i := range 50 {
+						if err := s.Self(mctx, "work", i); err != nil {
+							selfErrs.Add(1)
+							return
+						}
+					}
+				}()
+			}
+			return "ok", nil
+		}
+		h.HandleSelf("work", func(_ context.Context, s *Socket, _ any) (any, error) {
+			time.Sleep(time.Millisecond)
+			handled.Add(1)
+			return s.Assigns(), nil
+		})
+		_, url := newIDTestServer(t, h)
+		conn, _ := connectPage(t, url, "", "")
+		readPatches(t, conn)
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("mount goroutine timed out sending Self events")
+		}
+		if handled.Load() != 50 || selfErrs.Load() != 0 {
+			t.Fatalf("handled=%d selfErrs=%d, want handled=50 selfErrs=0", handled.Load(), selfErrs.Load())
+		}
+	})
+
+	t.Run("overflow before startActor marks stopped closes done and skips unmount", func(t *testing.T) {
+		var unmounts atomic.Int32
+		h := staticHandler()
+		h.HandleUnmount(func(*Socket) error {
+			unmounts.Add(1)
+			return nil
+		})
+		e := NewHttpHandler(t.Context(), h)
+		sock := newSocket(e, "prestart-overflow")
+		sock.useActor.Store(true)
+		sock.pendingMount.Store(true)
+		sock.mailbox.limit = 4
+		closedSlow := make(chan struct{}, 1)
+		sock.closeSlow = func() {
+			select {
+			case closedSlow <- struct{}{}:
+			default:
+			}
+		}
+		_, _ = sock.mailbox.enqueue(func(context.Context) {
+			t.Error("mount task ran after pre-start overflow")
+		})
+		e.AddSocket(sock)
+
+		overflowed := false
+		for range 10 {
+			if !sock.enqueueMailbox(func(context.Context) {}) {
+				overflowed = true
+				break
+			}
+		}
+		if !overflowed {
+			t.Fatal("expected pre-start mailbox overflow")
+		}
+		select {
+		case <-closedSlow:
+		case <-time.After(2 * time.Second):
+			t.Fatal("closeSlow not triggered on pre-start overflow")
+		}
+		select {
+		case <-sock.done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("sock.done not closed on pre-start overflow")
+		}
+		sock.startActor(t.Context())
+		if sock.actorStarted.Load() {
+			t.Fatal("startActor started an overflowed socket")
+		}
+		e.DeleteSocket(sock)
+		if unmounts.Load() != 0 {
+			t.Fatalf("unmounts = %d, want 0", unmounts.Load())
+		}
+	})
+
+	t.Run("cross-socket Render does not deadlock", func(t *testing.T) {
+		var peersMu sync.Mutex
+		peers := map[SocketID]*Socket{}
+		var unmounts atomic.Int32
+		entered := make(chan struct{}, 2)
+		release := make(chan struct{})
+
+		h := staticHandler()
+		h.HandleEvent("render-peer", func(ctx context.Context, s *Socket, p Params) (any, error) {
+			entered <- struct{}{}
+			<-release
+			peersMu.Lock()
+			peer := peers[SocketID(p.String("peer"))]
+			peersMu.Unlock()
+			if peer == nil {
+				return nil, errors.New("missing peer")
+			}
+			if err := peer.Render(ctx); err != nil {
+				return nil, err
+			}
+			return s.Assigns(), nil
+		})
+		h.HandleUnmount(func(*Socket) error {
+			unmounts.Add(1)
+			return nil
+		})
+
+		e, url := newIDTestServer(t, h)
+		c1, d1 := connectPage(t, url, "?"+cookieSocketID+"=rpeer-a", "")
+		c2, d2 := connectPage(t, url, "?"+cookieSocketID+"=rpeer-b", "")
+		readPatches(t, c1)
+		readPatches(t, c2)
+		s1, err := e.GetSocket(d1.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s2, err := e.GetSocket(d2.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		peersMu.Lock()
+		peers[d1.ID] = s1
+		peers[d2.ID] = s2
+		peersMu.Unlock()
+
+		sendRender := func(conn *websocket.Conn, peer SocketID) {
+			payload, _ := json.Marshal(map[string]string{"peer": string(peer)})
+			msg, _ := json.Marshal(Event{T: "render-peer", ID: 1, Data: payload})
+			if err := conn.Write(t.Context(), websocket.MessageText, msg); err != nil {
+				t.Errorf("write failed: %v", err)
+			}
+		}
+		sendRender(c1, d2.ID)
+		sendRender(c2, d1.ID)
+		<-entered
+		<-entered
+		close(release)
+
+		waitForAck(t, c1, 1)
+		waitForAck(t, c2, 1)
+		_ = c1.Close(websocket.StatusNormalClosure, "bye")
+		_ = c2.Close(websocket.StatusNormalClosure, "bye")
+		waitFor(t, "both render peers unmounted", func() bool {
+			return unmounts.Load() == 2
+		})
+	})
+
+	t.Run("pendingMount skips unmount only until mount enters", func(t *testing.T) {
+		var unmounts atomic.Int32
+		h := staticHandler()
+		h.HandleUnmount(func(*Socket) error {
+			unmounts.Add(1)
+			return nil
+		})
+		e := NewHttpHandler(t.Context(), h)
+
+		sock1 := newSocket(e, "pm-1")
+		sock1.pendingMount.Store(true)
+		e.AddSocket(sock1)
+		e.DeleteSocket(sock1)
+		if unmounts.Load() != 0 {
+			t.Fatalf("unmounts with pendingMount=true = %d, want 0", unmounts.Load())
+		}
+
+		sock2 := newSocket(e, "pm-2")
+		sock2.pendingMount.Store(false)
+		e.AddSocket(sock2)
+		e.DeleteSocket(sock2)
+		if unmounts.Load() != 1 {
+			t.Fatalf("unmounts with pendingMount=false = %d, want 1", unmounts.Load())
+		}
+	})
+}
+
+func requireWSClosed(t *testing.T, conn *websocket.Conn, timeout time.Duration) {
+	t.Helper()
+	rctx, rcancel := context.WithTimeout(t.Context(), timeout)
+	defer rcancel()
+	for {
+		_, _, err := conn.Read(rctx)
+		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("timed out after %v waiting for websocket to close", timeout)
+			}
+			return
+		}
+	}
 }
 
 func waitForAck(t *testing.T, conn *websocket.Conn, id int) {

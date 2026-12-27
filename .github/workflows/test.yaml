@@ -31,6 +31,15 @@ jobs:
           cache-dependency-path: |
             go.sum
             examples/go.sum
+      - name: Check formatting
+        shell: bash
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Files not formatted with gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
       - name: Vet root
         run: go vet ./...
       - name: Test root

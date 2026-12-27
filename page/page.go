@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -121,11 +123,12 @@ func (p *Page) mountComponent(parentID string, comp AnyComponent) error {
 		p.goMu.Lock()
 		p.mountDepth--
 		shouldFlush := p.mountDepth == 0
-		if shouldFlush && !succeeded {
+		discardAll := shouldFlush && !succeeded && parentID == ""
+		if discardAll {
 			p.pendingGo = nil
 		}
 		p.goMu.Unlock()
-		if shouldFlush && succeeded {
+		if shouldFlush && !discardAll {
 			p.flushPendingGo()
 		}
 	}()
@@ -165,6 +168,16 @@ func (p *Page) unmountExact(child AnyComponent) error {
 	return p.unmountComponent(id, false)
 }
 
+func runUnmountHook(comp AnyComponent) (err error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			slog.Error("component unmount panic", "component", comp.ID(), "panic", rec, "stack", string(debug.Stack()))
+			err = fmt.Errorf("component %q unmount panic: %v", comp.ID(), rec)
+		}
+	}()
+	return comp.unmount()
+}
+
 func (p *Page) unmountComponent(id string, skipSelfUnmount bool) error {
 	if p.unmounting[id] {
 		return nil
@@ -186,7 +199,7 @@ func (p *Page) unmountComponent(id string, skipSelfUnmount bool) error {
 
 	comp.cancelContext()
 	if !skipSelfUnmount {
-		if err := comp.unmount(); err != nil {
+		if err := runUnmountHook(comp); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -220,12 +233,11 @@ func (p *Page) Unmount() error {
 		return nil
 	}
 	p.unmounted = true
-	var err error
+	defer p.cancel()
 	if p.root != nil {
-		err = p.unmountComponent(p.root.ID(), false)
+		return p.unmountComponent(p.root.ID(), false)
 	}
-	p.cancel()
-	return err
+	return nil
 }
 
 func (p *Page) dispatchEvent(ctx context.Context, rawEvent string, params live.Params) error {
@@ -241,20 +253,31 @@ func (p *Page) dispatchEvent(ctx context.Context, rawEvent string, params live.P
 }
 
 func (p *Page) dispatchSelf(ctx context.Context, rawEvent string, data any) error {
+	var matchedComp AnyComponent
+	var matchedEvent string
 	if compID, eventName, ok := strings.Cut(rawEvent, eventSeparator); ok {
-		if comp, exists := p.components[compID]; exists && comp.hasSelf(eventName) {
-			return comp.dispatchSelf(ctx, eventName, data)
+		if comp, exists := p.components[compID]; exists {
+			if comp.hasSelf(eventName) {
+				return comp.dispatchSelf(ctx, eventName, data)
+			}
+			matchedComp = comp
+			matchedEvent = eventName
 		}
 	}
 	var errs []error
+	matchedBroadcast := false
 	for _, id := range slices.Clone(p.order) {
 		comp, ok := p.components[id]
 		if !ok || !comp.hasBroadcast(rawEvent) {
 			continue
 		}
+		matchedBroadcast = true
 		if err := comp.dispatchBroadcast(ctx, rawEvent, data); err != nil {
 			errs = append(errs, err)
 		}
+	}
+	if !matchedBroadcast && matchedComp != nil {
+		return fmt.Errorf("component %q missing self handler for %q: %w", matchedComp.ID(), matchedEvent, ErrNoSelfHandler)
 	}
 	return errors.Join(errs...)
 }

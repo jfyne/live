@@ -24,6 +24,8 @@ var (
 	ErrComponentAlreadyMounted = errors.New("component is already mounted")
 	// ErrNoParent is returned when NotifyParent is called on the root component.
 	ErrNoParent = errors.New("component has no parent")
+	// ErrNoSelfHandler is returned when a mounted component has no matching WithSelf handler.
+	ErrNoSelfHandler = errors.New("component missing self handler")
 	// ErrNotInActor is returned when a page tree operation is called off the socket actor goroutine.
 	ErrNotInActor = errors.New("component tree operation must run on the socket actor (use Context.Self from Context.Go)")
 )
@@ -189,11 +191,11 @@ func (c *Component[S]) dispatchEvent(ctx context.Context, event string, params l
 
 func (c *Component[S]) dispatchSelf(ctx context.Context, event string, data any) error {
 	if c == nil {
-		return live.ErrNoEventHandler
+		return ErrNoSelfHandler
 	}
 	fn, ok := c.selfs[event]
 	if !ok {
-		return fmt.Errorf("component %q missing self handler for %q: %w", c.id, event, live.ErrNoEventHandler)
+		return fmt.Errorf("component %q missing self handler for %q: %w", c.id, event, ErrNoSelfHandler)
 	}
 	return fn(ctx, c.newContext(), data)
 }

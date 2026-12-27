@@ -475,4 +475,78 @@ func TestViewReviewRegressions(t *testing.T) {
 			t.Fatalf("wrapped MountHandler state = (%v, %v), want (true, 99)", so.HasState(), so.State())
 		}
 	})
+
+	t.Run("DecodePayloadContext validates rawSelfData against nested, unrelated, replaced, and mutated payloads", func(t *testing.T) {
+		type item struct {
+			N int64 `json:"n"`
+		}
+		v, err := NewView[int]()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var gotTyped item
+		HandleSelfPayload(v, "env", func(_ context.Context, _ *SocketOf[int], p item) error {
+			gotTyped = p
+			return nil
+		})
+		res := make(chan [3]int64, 1)
+		h := staticHandler()
+		h.HandleSelf("env", func(ctx context.Context, _ *Socket, d any) (any, error) {
+			whole, err := DecodePayloadContext[item](ctx, d)
+			if err != nil {
+				return nil, err
+			}
+			nested, err := DecodePayloadContext[item](ctx, d.(map[string]any)["items"].([]any)[0])
+			if err != nil {
+				return nil, err
+			}
+			other, err := DecodePayloadContext[item](ctx, map[string]any{"n": 7.0})
+			if err != nil {
+				return nil, err
+			}
+			res <- [3]int64{whole.N, nested.N, other.N}
+			return nil, nil
+		})
+
+		ctx := t.Context()
+		e := NewHttpHandler(ctx, h)
+		s := NewSocket(ctx, e, "decode-ctx")
+		e.AddSocket(s)
+
+		var ev Event
+		if err := json.Unmarshal([]byte(`{"t":"env","s":{"n":9007199254740993,"items":[{"n":1}]}}`), &ev); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.handleSelf(ctx, "env", s, ev); err != nil {
+			t.Fatal(err)
+		}
+		if got := <-res; got != [3]int64{9007199254740993, 1, 7} {
+			t.Fatalf("got %v, want [9007199254740993 1 7]", got)
+		}
+
+		// Rewritten SelfData must not decode stale rawSelfData.
+		ev.SelfData = map[string]any{"n": 42.0, "items": []any{map[string]any{"n": 2.0}}}
+		if err := e.handleSelf(ctx, "env", s, ev); err != nil {
+			t.Fatal(err)
+		}
+		if got := <-res; got != [3]int64{42, 2, 7} {
+			t.Fatalf("rewritten got %v, want [42 2 7]", got)
+		}
+
+		// In-place mutated SelfData map must also deliver updated value to HandleSelfPayload.
+		ve := NewHttpHandler(ctx, v.Handler())
+		vs := NewSocket(ctx, ve, "decode-mutated")
+		ve.AddSocket(vs)
+		var ev2 Event
+		if err := json.Unmarshal([]byte(`{"t":"env","s":{"n":9007199254740993}}`), &ev2); err != nil {
+			t.Fatal(err)
+		}
+		ev2.SelfData.(map[string]any)["n"] = 123.0
+		if err := ve.handleSelf(ctx, "env", vs, ev2); err != nil {
+			t.Fatal(err)
+		}
+		if gotTyped.N != 123 {
+			t.Fatalf("mutated HandleSelfPayload got %d, want 123", gotTyped.N)
+		}
+	})
 }

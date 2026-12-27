@@ -29,16 +29,18 @@ const (
 // Event messages that are sent and received by the
 // socket.
 type Event struct {
-	T        string          `json:"t"`
-	ID       int             `json:"i,omitempty"`
-	Data     json.RawMessage `json:"d,omitempty"`
+	T           string          `json:"t"`
+	ID          int             `json:"i,omitempty"`
+	Data        json.RawMessage `json:"d,omitempty"`
 	SelfData    any             `json:"s,omitempty"`
 	rawSelfData json.RawMessage
 }
 
 // UnmarshalJSON keeps standard json.Unmarshal decoding for SelfData (so classic
-// handlers continue to see float64 for JSON numbers) while preserving the raw
-// JSON bytes for typed payload decoders.
+// handlers continue to see float64 for JSON numbers, even if the caller used
+// json.Decoder.UseNumber) while preserving the raw JSON bytes for typed payload
+// decoders. Because Event implements json.Unmarshaler, wrapper structs should
+// hold Event as a named field rather than embedding it.
 func (e *Event) UnmarshalJSON(b []byte) error {
 	type wireEvent struct {
 		T        string          `json:"t"`

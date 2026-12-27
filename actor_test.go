@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -348,7 +349,7 @@ func TestActorQueuesWorkBeforeStartActorAndUnblocksOnStop(t *testing.T) {
 
 		sock := newSocket(e, "prestart")
 		sock.useActor.Store(true)
-		_, _ = sock.mailbox.enqueue(func(aCtx context.Context) {
+		sock.mailbox.tryEnqueue(func(aCtx context.Context) {
 			record("mount")
 			sock.Assign("mounted")
 			if err := sock.renderDirect(aCtx); err != nil {
@@ -412,7 +413,7 @@ func TestActorQueuesWorkBeforeStartActorAndUnblocksOnStop(t *testing.T) {
 
 		sock := newSocket(e, "aborted")
 		sock.useActor.Store(true)
-		_, _ = sock.mailbox.enqueue(func(context.Context) {
+		sock.mailbox.tryEnqueue(func(context.Context) {
 			t.Error("mount task ran after stopActor")
 		})
 		e.AddSocket(sock)
@@ -698,7 +699,7 @@ func TestActorReviewRegressions(t *testing.T) {
 
 		block := make(chan struct{})
 		started := make(chan struct{})
-		if !sock.enqueueMailbox(func(context.Context) {
+		if !sock.enqueueOrOverflow(func(context.Context) {
 			close(started)
 			<-block
 		}) {
@@ -708,7 +709,7 @@ func TestActorReviewRegressions(t *testing.T) {
 
 		overflowed := false
 		for range 10 {
-			if !sock.enqueueMailbox(func(context.Context) {}) {
+			if !sock.enqueueOrOverflow(func(context.Context) {}) {
 				overflowed = true
 				break
 			}
@@ -896,14 +897,14 @@ func TestActorReviewRegressions(t *testing.T) {
 			default:
 			}
 		}
-		_, _ = sock.mailbox.enqueue(func(context.Context) {
+		_, _ = sock.mailbox.enqueueOrClose(func(context.Context) {
 			t.Error("mount task ran after pre-start overflow")
 		})
 		e.AddSocket(sock)
 
 		overflowed := false
 		for range 10 {
-			if !sock.enqueueMailbox(func(context.Context) {}) {
+			if !sock.enqueueOrOverflow(func(context.Context) {}) {
 				overflowed = true
 				break
 			}
@@ -1021,6 +1022,399 @@ func TestActorReviewRegressions(t *testing.T) {
 		e.DeleteSocket(sock2)
 		if unmounts.Load() != 1 {
 			t.Fatalf("unmounts with pendingMount=false = %d, want 1", unmounts.Load())
+		}
+	})
+
+	t.Run("disconnect drains quick handlers, slow mounts, many events, and eventErrors", func(t *testing.T) {
+		runCase := func(t *testing.T, conns, events int, handlerDelay, mountDelay time.Duration, firstErrors bool) {
+			t.Helper()
+			var handled, canceled atomic.Int64
+			h := staticHandler()
+			h.MountHandler = func(_ context.Context, s *Socket) (any, error) {
+				if s.Connected() && mountDelay > 0 {
+					time.Sleep(mountDelay)
+				}
+				return 0, nil
+			}
+			h.HandleEvent("inc", func(ctx context.Context, s *Socket, p Params) (any, error) {
+				if handlerDelay > 0 {
+					time.Sleep(handlerDelay)
+				}
+				if ctx.Err() != nil {
+					canceled.Add(1)
+				}
+				handled.Add(1)
+				if firstErrors && p.Int("i") == 0 {
+					return s.Assigns(), errors.New("first err")
+				}
+				return s.Assigns(), nil
+			})
+			_, url := newIDTestServer(t, h)
+			lossy := 0
+			for i := range conns {
+				before := handled.Load()
+				conn, _ := connectPage(t, url, fmt.Sprintf("?%s=dr-%d", cookieSocketID, i), "")
+				for j := range events {
+					d, _ := json.Marshal(map[string]int{"i": j})
+					b, _ := json.Marshal(Event{T: "inc", ID: j + 1, Data: d})
+					if err := conn.Write(t.Context(), websocket.MessageText, b); err != nil {
+						t.Fatal(err)
+					}
+				}
+				_ = conn.Close(websocket.StatusNormalClosure, "bye")
+				deadline := time.Now().Add(500*time.Millisecond + time.Duration(events)*handlerDelay)
+				for handled.Load()-before < int64(events) && time.Now().Before(deadline) {
+					time.Sleep(time.Millisecond)
+				}
+				if handled.Load()-before < int64(events) {
+					lossy++
+				}
+			}
+			if lossy > 0 || canceled.Load() > 0 {
+				t.Fatalf("lossy=%d/%d handled=%d/%d canceled=%d", lossy, conns, handled.Load(), conns*events, canceled.Load())
+			}
+		}
+
+		t.Run("instant handlers", func(t *testing.T) { runCase(t, 20, 5, 0, 0, false) })
+		t.Run("slow mount", func(t *testing.T) { runCase(t, 20, 1, time.Millisecond, 20*time.Millisecond, false) })
+		t.Run("many events", func(t *testing.T) { runCase(t, 10, 30, 2*time.Millisecond, 0, false) })
+		t.Run("eventErrors write failure", func(t *testing.T) { runCase(t, 20, 5, 0, 0, true) })
+	})
+
+	t.Run("close codes distinguish shutdown from panic and overflow", func(t *testing.T) {
+		pumpClose := func(c *websocket.Conn) chan websocket.StatusCode {
+			closed := make(chan websocket.StatusCode, 1)
+			go func() {
+				for {
+					if _, _, err := c.Read(context.Background()); err != nil {
+						closed <- websocket.CloseStatus(err)
+						return
+					}
+				}
+			}()
+			return closed
+		}
+
+		// Shutdown must stay StatusGoingAway (1001), never StatusInternalError (1011).
+		for range 20 {
+			h := staticHandler()
+			h.HandleEvent("ping", func(context.Context, *Socket, Params) (any, error) { return nil, nil })
+			base, stop := context.WithCancel(context.Background())
+			srv := httptest.NewUnstartedServer(NewHttpHandler(context.Background(), h))
+			srv.Config.BaseContext = func(net.Listener) context.Context { return base }
+			srv.Start()
+			c, _ := connectPage(t, srv.URL, "", "")
+			acks := make(chan int, 4)
+			closed := make(chan websocket.StatusCode, 1)
+			go func() {
+				for {
+					_, b, err := c.Read(context.Background())
+					if err != nil {
+						closed <- websocket.CloseStatus(err)
+						return
+					}
+					var ev Event
+					if json.Unmarshal(b, &ev) == nil && ev.T == EventAck {
+						acks <- ev.ID
+					}
+				}
+			}()
+			b, _ := json.Marshal(Event{T: "ping", ID: 1})
+			if err := c.Write(t.Context(), websocket.MessageText, b); err != nil {
+				srv.Close()
+				t.Fatal(err)
+			}
+			<-acks
+			stop()
+			code := <-closed
+			srv.Close()
+			if code == websocket.StatusInternalError || code != websocket.StatusGoingAway {
+				t.Fatalf("shutdown close status = %d, want %d", code, websocket.StatusGoingAway)
+			}
+		}
+
+		// Panics must close with StatusInternalError (1011), never StatusGoingAway (1001).
+		h := staticHandler()
+		boom := func(context.Context, *Socket, any) (any, error) { panic("boom") }
+		h.HandleSelf("boom", boom)
+		h.HandleEvent("evboom", func(context.Context, *Socket, Params) (any, error) { panic("boom") })
+		h.HandleEvent("selfboom", func(ctx context.Context, s *Socket, _ Params) (any, error) { return nil, s.Self(ctx, "boom", nil) })
+		h.HandleEvent("bcboom", func(ctx context.Context, s *Socket, _ Params) (any, error) { return nil, s.Broadcast("boom", nil) })
+		e, url := newIDTestServer(t, h)
+		e.BroadcastLimiter = nil
+		for _, ev := range []string{"evboom", "selfboom", "bcboom"} {
+			for range 20 {
+				c, _ := connectPage(t, url, "", "")
+				closed := pumpClose(c)
+				b, _ := json.Marshal(Event{T: ev, ID: 1})
+				if err := c.Write(t.Context(), websocket.MessageText, b); err != nil {
+					t.Fatal(err)
+				}
+				code := <-closed
+				if code != websocket.StatusInternalError {
+					t.Fatalf("%s close status = %d, want %d", ev, code, websocket.StatusInternalError)
+				}
+			}
+		}
+
+		// Overflow must not close with StatusGoingAway (1001).
+		ovH := staticHandler()
+		block := make(chan struct{})
+		full := make(chan *Socket, 1)
+		ovH.HandleEvent("hold", func(ctx context.Context, s *Socket, _ Params) (any, error) {
+			s.mailbox.mu.Lock()
+			s.mailbox.limit = 2
+			s.mailbox.mu.Unlock()
+			full <- s
+			<-block
+			return nil, nil
+		})
+		_, ovURL := newIDTestServer(t, ovH)
+		c, _ := connectPage(t, ovURL, "", "")
+		closed := pumpClose(c)
+		b, _ := json.Marshal(Event{T: "hold", ID: 1})
+		if err := c.Write(t.Context(), websocket.MessageText, b); err != nil {
+			t.Fatal(err)
+		}
+		sock := <-full
+		sock.enqueueOrOverflow(func(context.Context) {})
+		sock.enqueueOrOverflow(func(context.Context) {})
+		sock.enqueueOrOverflow(func(context.Context) {})
+		close(block)
+		code := <-closed
+		if code == websocket.StatusGoingAway {
+			t.Fatalf("overflow close status = %d, want non-1001 reconnectable code", code)
+		}
+	})
+
+	t.Run("on-actor Self loop returns ErrMailboxFull past limit without dropping accepted work", func(t *testing.T) {
+		h := staticHandler()
+		var accepted, fullErrs, otherErrs, handled atomic.Int64
+		h.HandleSelf("n", func(context.Context, *Socket, any) (any, error) {
+			handled.Add(1)
+			return nil, nil
+		})
+		h.HandleEvent("fan", func(ctx context.Context, s *Socket, _ Params) (any, error) {
+			for range 2000 {
+				err := s.Self(ctx, "n", nil)
+				switch {
+				case err == nil:
+					accepted.Add(1)
+				case errors.Is(err, ErrMailboxFull):
+					fullErrs.Add(1)
+				default:
+					otherErrs.Add(1)
+				}
+			}
+			return nil, nil
+		})
+		h.HandleEvent("ping", func(context.Context, *Socket, Params) (any, error) { return nil, nil })
+		_, url := newIDTestServer(t, h)
+		conn, _ := connectPage(t, url, "", "")
+		readPatches(t, conn)
+		for i, ev := range []string{"fan", "ping"} {
+			b, _ := json.Marshal(Event{T: ev, ID: i + 1})
+			if err := conn.Write(t.Context(), websocket.MessageText, b); err != nil {
+				t.Fatal(err)
+			}
+		}
+		waitForAck(t, conn, 1)
+		waitForAck(t, conn, 2)
+		waitFor(t, "all accepted Self calls handled", func() bool {
+			return handled.Load() == accepted.Load()
+		})
+		if accepted.Load() != maxMailboxSize || fullErrs.Load() != 2000-maxMailboxSize || otherErrs.Load() != 0 {
+			t.Fatalf("accepted=%d fullErrs=%d otherErrs=%d handled=%d", accepted.Load(), fullErrs.Load(), otherErrs.Load(), handled.Load())
+		}
+	})
+
+	t.Run("full mailbox external Self and client event wait instead of closing", func(t *testing.T) {
+		h := staticHandler()
+		release := make(chan struct{})
+		full := make(chan *Socket, 1)
+		var accepted, handled, pings atomic.Int64
+		h.HandleSelf("n", func(context.Context, *Socket, any) (any, error) {
+			handled.Add(1)
+			return nil, nil
+		})
+		h.HandleSelf("ext", func(context.Context, *Socket, any) (any, error) { return nil, nil })
+		h.HandleEvent("ping", func(context.Context, *Socket, Params) (any, error) {
+			pings.Add(1)
+			return nil, nil
+		})
+		h.HandleEvent("fill", func(ctx context.Context, s *Socket, _ Params) (any, error) {
+			for range maxMailboxSize {
+				if s.Self(ctx, "n", nil) == nil {
+					accepted.Add(1)
+				}
+			}
+			full <- s
+			<-release
+			return nil, nil
+		})
+		_, url := newIDTestServer(t, h)
+		conn, _ := connectPage(t, url, "", "")
+		readPatches(t, conn)
+		fillMsg, _ := json.Marshal(Event{T: "fill", ID: 1})
+		if err := conn.Write(t.Context(), websocket.MessageText, fillMsg); err != nil {
+			t.Fatal(err)
+		}
+		sock := <-full
+		pingMsg, _ := json.Marshal(Event{T: "ping", ID: 2})
+		if err := conn.Write(t.Context(), websocket.MessageText, pingMsg); err != nil {
+			t.Fatal(err)
+		}
+		extErr := make(chan error, 1)
+		go func() { extErr <- sock.Self(context.Background(), "ext", nil) }()
+		time.Sleep(100 * time.Millisecond)
+		close(release)
+		waitForAck(t, conn, 1)
+		waitForAck(t, conn, 2)
+		if err := <-extErr; err != nil {
+			t.Fatalf("external Self err = %v, want nil", err)
+		}
+		waitFor(t, "all accepted Self calls handled", func() bool {
+			return handled.Load() == accepted.Load() && pings.Load() == 1
+		})
+	})
+
+	t.Run("PubSub Receive burst delivers all messages without closing socket", func(t *testing.T) {
+		const n = 3000
+		var handled atomic.Int32
+		h := staticHandler()
+		h.HandleSelf("n", func(_ context.Context, _ *Socket, _ any) (any, error) {
+			handled.Add(1)
+			time.Sleep(200 * time.Microsecond)
+			return nil, nil
+		})
+		h.HandleEvent("ping", func(context.Context, *Socket, Params) (any, error) { return nil, nil })
+		e, url := newIDTestServer(t, h)
+		ps := NewPubSub(t.Context(), NewLocalTransport())
+		ps.Subscribe("topic", e)
+		conn, _ := connectPage(t, url, "", "")
+		readPatches(t, conn)
+		ping1, _ := json.Marshal(Event{T: "ping", ID: 1})
+		if err := conn.Write(t.Context(), websocket.MessageText, ping1); err != nil {
+			t.Fatal(err)
+		}
+		waitForAck(t, conn, 1)
+		for i := range n {
+			ps.Receive("topic", Event{T: "n", SelfData: i})
+		}
+		ping2, _ := json.Marshal(Event{T: "ping", ID: 2})
+		if err := conn.Write(t.Context(), websocket.MessageText, ping2); err != nil {
+			t.Fatal(err)
+		}
+		waitForAck(t, conn, 2)
+		if handled.Load() != n {
+			t.Fatalf("handled = %d, want %d", handled.Load(), n)
+		}
+	})
+
+	t.Run("stuck sockets share broadcast deadline and do not delay healthy socket", func(t *testing.T) {
+		prev := broadcastEnqueueTimeout
+		broadcastEnqueueTimeout = 150 * time.Millisecond
+		t.Cleanup(func() { broadcastEnqueueTimeout = prev })
+
+		h := staticHandler()
+		release := make(chan struct{})
+		defer close(release)
+		full := make(chan struct{}, 16)
+		gotHealthy := make(chan time.Time, 1)
+		var healthy atomic.Pointer[Socket]
+		h.HandleSelf("n", func(context.Context, *Socket, any) (any, error) { return nil, nil })
+		h.HandleSelf("bc", func(_ context.Context, s *Socket, _ any) (any, error) {
+			if s == healthy.Load() {
+				gotHealthy <- time.Now()
+			}
+			return nil, nil
+		})
+		h.HandleEvent("fill", func(ctx context.Context, s *Socket, _ Params) (any, error) {
+			for range maxMailboxSize {
+				_ = s.Self(ctx, "n", nil)
+			}
+			full <- struct{}{}
+			<-release
+			return nil, nil
+		})
+		h.HandleEvent("me", func(_ context.Context, s *Socket, _ Params) (any, error) {
+			healthy.Store(s)
+			return nil, nil
+		})
+		e, url := newIDTestServer(t, h)
+		e.BroadcastLimiter = nil
+		for range 10 {
+			c, _ := connectPage(t, url, "", "")
+			readPatches(t, c)
+			b, _ := json.Marshal(Event{T: "fill", ID: 1})
+			if err := c.Write(t.Context(), websocket.MessageText, b); err != nil {
+				t.Fatal(err)
+			}
+			<-full
+		}
+		hc, _ := connectPage(t, url, "", "")
+		readPatches(t, hc)
+		b, _ := json.Marshal(Event{T: "me", ID: 1})
+		if err := hc.Write(t.Context(), websocket.MessageText, b); err != nil {
+			t.Fatal(err)
+		}
+		waitForAck(t, hc, 1)
+
+		start := time.Now()
+		if err := e.Broadcast("bc", nil); err != nil {
+			t.Fatal(err)
+		}
+		total := time.Since(start)
+		at := (<-gotHealthy).Sub(start)
+		if at > 150*time.Millisecond {
+			t.Fatalf("healthy socket delayed by %v", at)
+		}
+		if total > time.Second {
+			t.Fatalf("Broadcast took %v, expected shared deadline near %v", total, broadcastEnqueueTimeout)
+		}
+	})
+
+	t.Run("broadcast from handler with full own mailbox does not deadlock", func(t *testing.T) {
+		for _, withPubSub := range []bool{false, true} {
+			name := "direct"
+			if withPubSub {
+				name = "pubsub"
+			}
+			t.Run(name, func(t *testing.T) {
+				h := staticHandler()
+				took := make(chan time.Duration, 1)
+				h.HandleSelf("n", func(context.Context, *Socket, any) (any, error) { return nil, nil })
+				h.HandleEvent("go", func(ctx context.Context, s *Socket, _ Params) (any, error) {
+					for range maxMailboxSize {
+						_ = s.Self(ctx, "n", nil)
+					}
+					start := time.Now()
+					for range 3 {
+						_ = s.Broadcast("n", nil)
+					}
+					took <- time.Since(start)
+					return nil, nil
+				})
+				e, url := newIDTestServer(t, h)
+				e.BroadcastLimiter = nil
+				if withPubSub {
+					NewPubSub(t.Context(), NewLocalTransport()).Subscribe("x", e)
+				}
+				c, _ := connectPage(t, url, "", "")
+				readPatches(t, c)
+				b, _ := json.Marshal(Event{T: "go", ID: 1})
+				if err := c.Write(t.Context(), websocket.MessageText, b); err != nil {
+					t.Fatal(err)
+				}
+				select {
+				case d := <-took:
+					if d > 3*time.Second {
+						t.Fatalf("broadcast from full handler blocked for %v", d)
+					}
+				case <-time.After(10 * time.Second):
+					t.Fatal("broadcast from full handler deadlocked")
+				}
+			})
 		}
 	})
 }

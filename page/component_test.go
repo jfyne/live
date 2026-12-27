@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1290,6 +1291,224 @@ func TestPageReviewRegressions(t *testing.T) {
 					t.Fatalf("%s status = %d, want 500 (body=%q)", tc.name, rr.Code, rr.Body.String())
 				}
 			})
+		}
+	})
+
+	t.Run("missing self handler returns ErrNoSelfHandler and reaches client as error", func(t *testing.T) {
+		var notifyErr, sendErr, sendIDErr error
+		h := live.NewHandler(
+			WithRoot(func(_ context.Context, _ *live.Socket) (AnyComponent, error) {
+				return New[string]("root",
+					WithState("ok"),
+					WithEvent("add", func(_ context.Context, c *Context[string], _ live.Params) error {
+						kid, err := New[string]("kid",
+							WithState("k"),
+							WithEvent("notify", func(ctx context.Context, cc *Context[string], _ live.Params) error {
+								notifyErr = cc.NotifyParent(ctx, "nosuch", nil)
+								return notifyErr
+							}),
+							WithEvent("send", func(ctx context.Context, cc *Context[string], _ live.Params) error {
+								sendErr = cc.Send(ctx, cc.comp, "nosuch", nil)
+								return sendErr
+							}),
+							WithEvent("sendid", func(ctx context.Context, cc *Context[string], _ live.Params) error {
+								sendIDErr = cc.SendID(ctx, "root", "nosuch", nil)
+								return sendIDErr
+							}),
+							WithHTML[string](`<span>{{.State}}</span>`),
+						)
+						if err != nil {
+							return err
+						}
+						return c.Mount(kid)
+					}),
+					WithHTML[string](`<html><body>{{.State}}</body></html>`),
+				)
+			}),
+		)
+		srv := httptest.NewServer(live.NewHttpHandler(t.Context(), h))
+		defer srv.Close()
+		conn, _ := dialWS(t, srv.URL, "")
+		sendAndWait(t, conn, 1, "root--add", nil)
+
+		collectErr := func(id int, evName string) bool {
+			b, _ := json.Marshal(live.Event{T: evName, ID: id, Data: json.RawMessage(`{}`)})
+			if err := conn.Write(t.Context(), websocket.MessageText, b); err != nil {
+				t.Fatal(err)
+			}
+			sawErr := false
+			for {
+				ev := readWS(t, conn)
+				if ev.T == live.EventError {
+					sawErr = true
+				}
+				if ev.T == live.EventAck && ev.ID == id {
+					return sawErr
+				}
+			}
+		}
+
+		if !collectErr(2, "kid--notify") {
+			t.Fatal("NotifyParent missing self handler did not reach client as EventError")
+		}
+		if !collectErr(3, "kid--send") {
+			t.Fatal("Send missing self handler did not reach client as EventError")
+		}
+		if !collectErr(4, "kid--sendid") {
+			t.Fatal("SendID missing self handler did not reach client as EventError")
+		}
+		for name, err := range map[string]error{"NotifyParent": notifyErr, "Send": sendErr, "SendID": sendIDErr} {
+			if !errors.Is(err, ErrNoSelfHandler) {
+				t.Fatalf("%s err = %v, want ErrNoSelfHandler", name, err)
+			}
+			if errors.Is(err, live.ErrNoEventHandler) {
+				t.Fatalf("%s err = %v must not wrap live.ErrNoEventHandler", name, err)
+			}
+		}
+	})
+
+	t.Run("mistyped Self on mounted component returns ErrNoSelfHandler while unmounted and unsubscribed stay silent", func(t *testing.T) {
+		p := newPage(t.Context(), nil)
+		root, err := New[int]("root",
+			WithSelf("real", func(context.Context, *Context[int], any) error { return nil }),
+			WithHTML[int](`<html><body>{{.State}}</body></html>`),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.mountComponent("", root); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.dispatchSelf(t.Context(), "root--typo", 1); !errors.Is(err, ErrNoSelfHandler) {
+			t.Fatalf("root--typo err = %v, want ErrNoSelfHandler", err)
+		}
+		if err := p.dispatchSelf(t.Context(), "gone--x", 1); err != nil {
+			t.Fatalf("gone--x err = %v, want nil", err)
+		}
+		if err := p.dispatchSelf(t.Context(), "topic", 1); err != nil {
+			t.Fatalf("unsubscribed topic err = %v, want nil", err)
+		}
+	})
+
+	t.Run("panic in unmount hook still runs all hooks and cancels page context", func(t *testing.T) {
+		for _, who := range []string{"a", "b", "root"} {
+			t.Run(who, func(t *testing.T) {
+				p := newPage(t.Context(), nil)
+				var ran []string
+				hook := func(id string) Option[int] {
+					return WithUnmount(func(*Context[int]) error {
+						ran = append(ran, id)
+						if id == who {
+							panic("boom " + id)
+						}
+						return nil
+					})
+				}
+				a, err := New[int]("a", WithHTML[int](`<b>{{.State}}</b>`), hook("a"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				b, err := New[int]("b", WithHTML[int](`<b>{{.State}}</b>`), hook("b"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				root, err := New[int]("root",
+					WithHTML[int](`<html><body>{{.State}}</body></html>`),
+					hook("root"),
+					WithMount(func(_ context.Context, c *Context[int]) (int, error) {
+						return 0, errors.Join(c.Mount(a), c.Mount(b))
+					}),
+				)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := p.mountComponent("", root); err != nil {
+					t.Fatal(err)
+				}
+				unmountErr := p.Unmount()
+				slices.Sort(ran)
+				if !slices.Equal(ran, []string{"a", "b", "root"}) {
+					t.Fatalf("ran = %v, want [a b root]", ran)
+				}
+				if unmountErr == nil || !strings.Contains(unmountErr.Error(), "boom "+who) {
+					t.Fatalf("unmount err = %v, want panic for %s", unmountErr, who)
+				}
+				if p.ctx.Err() == nil {
+					t.Fatal("page context was not cancelled")
+				}
+				if len(p.components) != 0 || a.isMounted() || b.isMounted() || root.isMounted() {
+					t.Fatalf("incomplete teardown: left=%d a=%v b=%v root=%v", len(p.components), a.isMounted(), b.isMounted(), root.isMounted())
+				}
+			})
+		}
+	})
+
+	t.Run("failed child mount preserves parent Go while skipping child and grandchild Go, and failed root runs none", func(t *testing.T) {
+		var parentGo, childGo, grandGo atomic.Int64
+		h := live.NewHandler(
+			WithRoot(func(_ context.Context, _ *live.Socket) (AnyComponent, error) {
+				return New[int]("root",
+					WithHTML[int](`<html><body>{{.State}}</body></html>`),
+					WithSelf("hello", func(_ context.Context, c *Context[int], _ any) error {
+						c.Go(func(context.Context) { parentGo.Add(1) })
+						return nil
+					}),
+					WithEvent("fail", func(ctx context.Context, c *Context[int], _ live.Params) error {
+						grand, _ := New[int]("grand",
+							WithHTML[int](`<b>{{.State}}</b>`),
+							WithMount(func(_ context.Context, cc *Context[int]) (int, error) {
+								cc.Go(func(context.Context) { grandGo.Add(1) })
+								return 0, nil
+							}),
+						)
+						child, _ := New[int]("child",
+							WithHTML[int](`<b>{{.State}}</b>`),
+							WithMount(func(_ context.Context, cc *Context[int]) (int, error) {
+								cc.Go(func(context.Context) { childGo.Add(1) })
+								if err := errors.Join(cc.Mount(grand), cc.NotifyParent(ctx, "hello", nil)); err != nil {
+									return 0, err
+								}
+								return 0, errors.New("child failed")
+							}),
+						)
+						_ = c.Mount(child)
+						return nil
+					}),
+				)
+			}),
+		)
+		srv := httptest.NewServer(live.NewHttpHandler(t.Context(), h))
+		defer srv.Close()
+		conn, _ := dialWS(t, srv.URL, "")
+		sendAndWait(t, conn, 1, "root--fail", nil)
+		time.Sleep(150 * time.Millisecond)
+		if parentGo.Load() != 1 || childGo.Load() != 0 || grandGo.Load() != 0 {
+			t.Fatalf("parentGo=%d childGo=%d grandGo=%d, want 1, 0, 0", parentGo.Load(), childGo.Load(), grandGo.Load())
+		}
+
+		// Failed root mount must run zero Go callbacks.
+		var rootFailGo atomic.Int64
+		p := newPage(t.Context(), nil)
+		kid, _ := New[int]("kid",
+			WithHTML[int](`<b>{{.State}}</b>`),
+			WithMount(func(_ context.Context, c *Context[int]) (int, error) {
+				c.Go(func(context.Context) { rootFailGo.Add(1) })
+				return 0, nil
+			}),
+		)
+		root, _ := New[int]("root",
+			WithHTML[int](`<html><body>{{.State}}</body></html>`),
+			WithMount(func(_ context.Context, c *Context[int]) (int, error) {
+				c.Go(func(context.Context) { rootFailGo.Add(1) })
+				return 0, errors.Join(c.Mount(kid), errors.New("root failed"))
+			}),
+		)
+		if err := p.mountComponent("", root); err == nil {
+			t.Fatal("expected root mount error")
+		}
+		time.Sleep(100 * time.Millisecond)
+		if rootFailGo.Load() != 0 {
+			t.Fatalf("rootFailGo = %d, want 0", rootFailGo.Load())
 		}
 	})
 }

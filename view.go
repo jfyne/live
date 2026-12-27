@@ -274,15 +274,27 @@ func HandleSelfPayload[S any, P any](v *View[S], event string, fn func(ctx conte
 	})
 }
 
+func rawSelfDataMatches(data any, raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var orig any
+	if err := json.Unmarshal(raw, &orig); err != nil {
+		return false
+	}
+	return reflect.DeepEqual(data, orig)
+}
+
 // DecodePayloadContext converts data to P, preferring raw JSON SelfData bytes
-// carried in ctx (from Event.UnmarshalJSON) so large integers preserve exact
-// precision across JSON PubSub transports while classic handlers continue to
-// receive float64.
+// carried in ctx (from Event.UnmarshalJSON) only when data still matches the
+// standard JSON decoding of those raw bytes, so large integers preserve exact
+// precision across JSON PubSub transports without misdecoding nested items or
+// rewritten payloads.
 func DecodePayloadContext[P any](ctx context.Context, data any) (P, error) {
 	if p, ok := data.(P); ok {
 		return p, nil
 	}
-	if raw, ok := rawSelfDataFromContext(ctx); ok {
+	if raw, ok := rawSelfDataFromContext(ctx); ok && rawSelfDataMatches(data, raw) {
 		if len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 			return DecodePayload[P](nil)
 		}

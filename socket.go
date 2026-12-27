@@ -48,6 +48,10 @@ const (
 	infiniteTTL = 10_000 * (24 * time.Hour)
 )
 
+// broadcastEnqueueTimeout bounds how long an off-actor broadcast waits for
+// space in a full socket mailbox before closing that socket as too slow.
+var broadcastEnqueueTimeout = time.Second
+
 type SocketID string
 
 var (
@@ -97,15 +101,50 @@ func inAnyActor() bool {
 	return ok
 }
 
+type enqueueResult int
+
+const (
+	enqueueOK enqueueResult = iota
+	enqueueClosed
+	enqueueFull
+)
+
 type actorMailbox struct {
 	mu     sync.Mutex
 	queue  []func(context.Context)
 	wake   chan struct{}
+	space  chan struct{}
 	limit  int
 	closed bool
 }
 
-func (m *actorMailbox) enqueue(fn func(context.Context)) (ok, overflowed bool) {
+func (m *actorMailbox) notifySpaceLocked() {
+	if m.space != nil {
+		close(m.space)
+		m.space = nil
+	}
+}
+
+func (m *actorMailbox) tryEnqueue(fn func(context.Context)) enqueueResult {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return enqueueClosed
+	}
+	if m.limit > 0 && len(m.queue) >= m.limit {
+		m.mu.Unlock()
+		return enqueueFull
+	}
+	m.queue = append(m.queue, fn)
+	m.mu.Unlock()
+	select {
+	case m.wake <- struct{}{}:
+	default:
+	}
+	return enqueueOK
+}
+
+func (m *actorMailbox) enqueueOrClose(fn func(context.Context)) (ok, overflowed bool) {
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
@@ -114,6 +153,7 @@ func (m *actorMailbox) enqueue(fn func(context.Context)) (ok, overflowed bool) {
 	if m.limit > 0 && len(m.queue) >= m.limit {
 		m.closed = true
 		m.queue = nil
+		m.notifySpaceLocked()
 		m.mu.Unlock()
 		return false, true
 	}
@@ -124,6 +164,53 @@ func (m *actorMailbox) enqueue(fn func(context.Context)) (ok, overflowed bool) {
 	default:
 	}
 	return true, false
+}
+
+func (m *actorMailbox) enqueueWait(ctx context.Context, done, actorDone <-chan struct{}, timeout time.Duration, fn func(context.Context)) (enqueueResult, error) {
+	var timer *time.Timer
+	var timerC <-chan time.Time
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	for {
+		m.mu.Lock()
+		if m.closed {
+			m.mu.Unlock()
+			return enqueueClosed, nil
+		}
+		if m.limit <= 0 || len(m.queue) < m.limit {
+			m.queue = append(m.queue, fn)
+			m.mu.Unlock()
+			select {
+			case m.wake <- struct{}{}:
+			default:
+			}
+			return enqueueOK, nil
+		}
+		if m.space == nil {
+			m.space = make(chan struct{})
+		}
+		spaceCh := m.space
+		m.mu.Unlock()
+
+		if timeout > 0 && timer == nil {
+			timer = time.NewTimer(timeout)
+			timerC = timer.C
+		}
+		select {
+		case <-spaceCh:
+		case <-done:
+			return enqueueClosed, nil
+		case <-actorDone:
+			return enqueueClosed, nil
+		case <-ctx.Done():
+			return enqueueFull, ctx.Err()
+		case <-timerC:
+			return enqueueFull, nil
+		}
+	}
 }
 
 func (m *actorMailbox) pop() (func(context.Context), bool) {
@@ -138,6 +225,7 @@ func (m *actorMailbox) pop() (func(context.Context), bool) {
 	if len(m.queue) == 0 {
 		m.queue = nil
 	}
+	m.notifySpaceLocked()
 	return fn, true
 }
 
@@ -145,6 +233,7 @@ func (m *actorMailbox) close() {
 	m.mu.Lock()
 	m.closed = true
 	m.queue = nil
+	m.notifySpaceLocked()
 	m.mu.Unlock()
 }
 
@@ -165,17 +254,18 @@ type Socket struct {
 	uploadConfigs []*UploadConfig
 	uploads       UploadContext
 
-	mailbox      actorMailbox
-	useActor     atomic.Bool
-	actorStarted atomic.Bool
-	actorGID     atomic.Uint64
-	actorBusy    atomic.Bool
-	pendingMount atomic.Bool
-	unmountMu    sync.Mutex
-	actorMu      sync.Mutex
-	actorStopped bool
-	actorCtx     context.Context
-	actorCancel  context.CancelFunc
+	mailbox          actorMailbox
+	useActor         atomic.Bool
+	actorStarted     atomic.Bool
+	actorGID         atomic.Uint64
+	actorBusy        atomic.Bool
+	actorCloseStatus atomic.Int32
+	pendingMount     atomic.Bool
+	unmountMu        sync.Mutex
+	actorMu          sync.Mutex
+	actorStopped     bool
+	actorCtx         context.Context
+	actorCancel      context.CancelFunc
 	// mounting and pendingGo are guarded by actorMu.
 	mounting  bool
 	pendingGo []func(context.Context)
@@ -195,21 +285,26 @@ type Socket struct {
 // It is safe for concurrent use.
 //
 // When called from another socket's actor goroutine, the render is queued
-// asynchronously to avoid cross-socket deadlocks. A handler must not wait
-// synchronously for a goroutine it spawned that calls Render on the same socket.
+// asynchronously to avoid cross-socket deadlocks (returning ErrMailboxFull if
+// the target mailbox is full). A handler must not wait synchronously for a
+// goroutine it spawned that calls Render on the same socket.
 func (s *Socket) Render(ctx context.Context) error {
 	if !s.useActor.Load() || s.onActorGoroutine() {
 		return s.renderDirect(ctx)
 	}
 	if inAnyActor() {
-		if !s.enqueueMailbox(func(aCtx context.Context) {
+		switch s.mailbox.tryEnqueue(func(aCtx context.Context) {
 			if err := s.renderDirect(aCtx); err != nil {
 				slog.Error("socket render error", "err", err)
 			}
 		}) {
+		case enqueueOK:
+			return nil
+		case enqueueFull:
+			return ErrMailboxFull
+		default:
 			return ErrNoSocket
 		}
-		return nil
 	}
 	var renderErr error
 	if err := s.do(ctx, func(aCtx context.Context) {
@@ -526,21 +621,37 @@ func (s *Socket) InActor() bool {
 	return s.onActorGoroutine()
 }
 
-func (s *Socket) enqueueMailbox(fn func(context.Context)) bool {
-	ok, overflowed := s.mailbox.enqueue(fn)
+func (s *Socket) setActorCloseStatus(code websocket.StatusCode) {
+	s.actorCloseStatus.CompareAndSwap(0, int32(code))
+}
+
+func (s *Socket) closeStatus() websocket.StatusCode {
+	if code := websocket.StatusCode(s.actorCloseStatus.Load()); code != 0 {
+		return code
+	}
+	return websocket.StatusGoingAway
+}
+
+func (s *Socket) overflowActor() {
+	s.setActorCloseStatus(websocket.StatusPolicyViolation)
+	s.actorMu.Lock()
+	s.actorStopped = true
+	cancel := s.actorCancel
+	started := s.actorStarted.Load()
+	s.actorMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if !started {
+		s.closeDone()
+	}
+	go s.closeSlow()
+}
+
+func (s *Socket) enqueueOrOverflow(fn func(context.Context)) bool {
+	ok, overflowed := s.mailbox.enqueueOrClose(fn)
 	if overflowed {
-		s.actorMu.Lock()
-		s.actorStopped = true
-		cancel := s.actorCancel
-		started := s.actorStarted.Load()
-		s.actorMu.Unlock()
-		if cancel != nil {
-			cancel()
-		}
-		if !started {
-			s.closeDone()
-		}
-		go s.closeSlow()
+		s.overflowActor()
 	}
 	return ok
 }
@@ -633,7 +744,7 @@ func (s *Socket) do(ctx context.Context, fn func(context.Context)) error {
 	}
 	done := make(chan struct{})
 	var panicked bool
-	if !s.enqueueMailbox(func(aCtx context.Context) {
+	res, err := s.mailbox.enqueueWait(ctx, s.done, actorDone, -1, func(aCtx context.Context) {
 		defer close(done)
 		defer func() {
 			if r := recover(); r != nil {
@@ -642,7 +753,11 @@ func (s *Socket) do(ctx context.Context, fn func(context.Context)) error {
 			}
 		}()
 		fn(aCtx)
-	}) {
+	})
+	if err != nil {
+		return err
+	}
+	if res != enqueueOK {
 		return ErrNoSocket
 	}
 	select {
@@ -660,23 +775,14 @@ func (s *Socket) do(ctx context.Context, fn func(context.Context)) error {
 	}
 }
 
-func (s *Socket) enqueueAsync(fn func(context.Context)) bool {
-	if !s.useActor.Load() {
-		fn(context.Background())
-		return true
-	}
-	return s.enqueueMailbox(fn)
-}
-
-// Self sends an event to this socket itself. Will be handled in the
-// handlers HandleSelf function.
-//
 // When called from inside any socket's actor goroutine (for example inside an
 // event, params, or self handler), the event is queued asynchronously so
-// neither same-socket nor cross-socket calls can deadlock. External callers
-// (including goroutines started from a handler that reuse its ctx) wait until
-// the event has been processed or ctx/socket ends. A handler must not wait
-// synchronously for a goroutine it spawned that calls Self on the same socket.
+// neither same-socket nor cross-socket calls can deadlock. If the target
+// mailbox is full, Self returns ErrMailboxFull without discarding already
+// accepted work or closing the socket. External callers (including goroutines
+// started from a handler that reuse its ctx) wait until the event has been
+// processed or ctx/socket ends. A handler must not wait synchronously for a
+// goroutine it spawned that calls Self on the same socket.
 func (s *Socket) Self(ctx context.Context, event string, data any) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -692,12 +798,16 @@ func (s *Socket) Self(ctx context.Context, event string, data any) error {
 		return nil
 	}
 	if s.inActor() || inAnyActor() {
-		if !s.enqueueMailbox(func(aCtx context.Context) {
+		switch s.mailbox.tryEnqueue(func(aCtx context.Context) {
 			s.engine.self(aCtx, s, msg)
 		}) {
+		case enqueueOK:
+			return nil
+		case enqueueFull:
+			return ErrMailboxFull
+		default:
 			return ErrNoSocket
 		}
-		return nil
 	}
 	return s.do(ctx, func(aCtx context.Context) {
 		s.engine.self(aCtx, s, msg)
@@ -743,6 +853,7 @@ func (s *Socket) runTask(actorCtx context.Context, fn func(context.Context)) {
 		s.actorBusy.Store(false)
 		if rec := recover(); rec != nil {
 			slog.Error("socket actor panic", "socket", s.ID(), "panic", rec, "stack", string(debug.Stack()))
+			s.setActorCloseStatus(websocket.StatusInternalError)
 			s.cancelActor()
 		}
 	}()

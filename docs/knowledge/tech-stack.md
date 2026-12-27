@@ -2,7 +2,7 @@
 
 ## Languages
 
-- **Go 1.25+**: Backend framework implementation
+- **Go 1.26+**: Backend framework implementation
 - **TypeScript 7 / JavaScript (ESM)**: Browser client library for WebSocket communication, WeakMap-tracked event handling, and DOM patching
 
 ## Key Dependencies

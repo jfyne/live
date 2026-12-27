@@ -12,11 +12,18 @@
     {{end}}
 </div>
 <div class="controls">
+    {{if .Assigns.HasPrev}}
+    <div>
+        <a live-patch href="?page={{.Assigns.PrevPage}}">Previous page via client patch</a>
+    </div>
+    {{end}}
+    {{if .Assigns.HasNext}}
     <div>
         <a live-patch href="?page={{.Assigns.NextPage}}">Next page via client patch</a>
     </div>
     <div>
         <button live-click="next-page" live-value-page="{{.Assigns.NextPage}}">Next page via serverside patch</button>
     </div>
+    {{end}}
 </div>
 {{ end }}

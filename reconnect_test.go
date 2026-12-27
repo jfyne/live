@@ -174,33 +174,40 @@ func TestOverlappingDeletesKeepIDReserved(t *testing.T) {
 	s1 := newSocket(e, "one")
 	e.AddSocket(s1)
 	s1.Assign("first")
-	s2 := newSocket(e, "one")
-	e.AddSocket(s2)
-	s2.Assign("second")
 
 	finished := make(chan struct{}, 2)
 	go func() {
 		e.DeleteSocket(s1)
 		finished <- struct{}{}
 	}()
+	done1 := <-unmounting
+	var once1, once2 sync.Once
+	close1 := func() { once1.Do(func() { close(done1) }) }
+	waited := 0
+	var done2 chan struct{}
+	close2 := func() {
+		if done2 != nil {
+			once2.Do(func() { close(done2) })
+		}
+	}
+	expected := 1
+	t.Cleanup(func() {
+		close1()
+		close2()
+		for ; waited < expected; waited++ {
+			<-finished
+		}
+	})
+
+	s2 := newSocket(e, "one")
+	e.AddSocket(s2)
+	s2.Assign("second")
+	expected = 2
 	go func() {
 		e.DeleteSocket(s2)
 		finished <- struct{}{}
 	}()
-
-	done1 := <-unmounting
-	done2 := <-unmounting
-	var once1, once2 sync.Once
-	close1 := func() { once1.Do(func() { close(done1) }) }
-	close2 := func() { once2.Do(func() { close(done2) }) }
-	waited := 0
-	t.Cleanup(func() {
-		close1()
-		close2()
-		for ; waited < 2; waited++ {
-			<-finished
-		}
-	})
+	done2 = <-unmounting
 
 	close1()
 	<-finished
@@ -223,6 +230,7 @@ func TestDeletedSocketSaveAndRestoreRenderAreNoOps(t *testing.T) {
 
 	e := NewHttpHandler(ctx, NewHandler())
 	old := newSocket(e, "one")
+	e.AddSocket(old)
 	old.Assign("old")
 	e.DeleteSocket(old)
 

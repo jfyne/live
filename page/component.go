@@ -77,7 +77,7 @@ func NewComponent(ID string, h *live.Handler, s *live.Socket, configurations ...
 	}
 	for _, conf := range configurations {
 		if err := conf(c); err != nil {
-			return &Component{}, err
+			return nil, err
 		}
 	}
 
@@ -107,37 +107,37 @@ func (c *Component) Self(ctx context.Context, s *live.Socket, event string, data
 
 // HandleSelf handles scoped incoming events send by a components Self function.
 func (c *Component) HandleSelf(event string, handler SelfHandler) {
-	c.Handler.HandleSelf(c.Event(event), func(ctx context.Context, s *live.Socket, d any) (any, error) {
+	registerSelf(c.Handler, c.Socket, c.Event(event), func(ctx context.Context, s *live.Socket, d any) (any, error) {
 		state, err := handler(ctx, d)
 		if err != nil {
-			return s.Assigns(), err
+			return socketAssigns(s), err
 		}
 		c.State = state
-		return s.Assigns(), nil
+		return socketAssigns(s), nil
 	})
 }
 
 // HandleEvent handles a component event sent from a connected socket.
 func (c *Component) HandleEvent(event string, handler EventHandler) {
-	c.Handler.HandleEvent(c.Event(event), func(ctx context.Context, s *live.Socket, p live.Params) (any, error) {
+	registerEvent(c.Handler, c.Socket, c.Event(event), func(ctx context.Context, s *live.Socket, p live.Params) (any, error) {
 		state, err := handler(ctx, p)
 		if err != nil {
-			return s.Assigns(), err
+			return socketAssigns(s), err
 		}
 		c.State = state
-		return s.Assigns(), nil
+		return socketAssigns(s), nil
 	})
 }
 
 // HandleParams handles parameter changes. Caution these handlers are not scoped to a specific component.
 func (c *Component) HandleParams(handler EventHandler) {
-	c.Handler.HandleParams(func(ctx context.Context, s *live.Socket, p live.Params) (any, error) {
+	registerParams(c.Handler, c.Socket, c.ID, func(ctx context.Context, s *live.Socket, p live.Params) (any, error) {
 		state, err := handler(ctx, p)
 		if err != nil {
-			return s.Assigns(), err
+			return socketAssigns(s), err
 		}
 		c.State = state
-		return s.Assigns(), nil
+		return socketAssigns(s), nil
 	})
 }
 

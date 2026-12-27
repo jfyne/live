@@ -67,6 +67,7 @@ type Engine struct {
 	getSocketC      chan engineGetSocket
 	deleteSocketC   chan engineDeleteSocket
 	iterateSocketsC chan engineIterateSockets
+	done            chan struct{}
 
 	// IgnoreFaviconRequest setting to ignore requests for /favicon.ico.
 	IgnoreFaviconRequest bool
@@ -104,7 +105,7 @@ type engineDeleteSocket struct {
 	// release frees the ID. Until then it stays in use, although the socket
 	// can no longer be found.
 	release bool
-	resp    chan struct{}
+	resp    chan bool
 }
 
 type engineIterateSockets struct {
@@ -112,6 +113,9 @@ type engineIterateSockets struct {
 }
 
 func (e *Engine) operate(ctx context.Context) {
+	if e.done != nil {
+		defer close(e.done)
+	}
 	socketMap := map[SocketID]*Socket{}
 	// IDs of sockets that are being deleted.
 	deleting := map[SocketID]int{}
@@ -140,13 +144,14 @@ func (e *Engine) operate(ctx context.Context) {
 				} else {
 					deleting[id]--
 				}
-			} else {
-				if socketMap[id] == op.Socket {
-					delete(socketMap, id)
-				}
+				op.resp <- true
+			} else if cur, ok := socketMap[id]; ok && cur == op.Socket {
+				delete(socketMap, id)
 				deleting[id]++
+				op.resp <- true
+			} else {
+				op.resp <- false
 			}
-			op.resp <- struct{}{}
 		case op := <-e.iterateSocketsC:
 			op.resp <- slices.Collect(maps.Values(socketMap))
 		case <-ctx.Done():
@@ -171,6 +176,7 @@ func NewHttpHandler(ctx context.Context, h *Handler, configs ...EngineConfig) *E
 		getSocketC:           make(chan engineGetSocket),
 		deleteSocketC:        make(chan engineDeleteSocket),
 		iterateSocketsC:      make(chan engineIterateSockets),
+		done:                 make(chan struct{}),
 	}
 	for _, conf := range configs {
 		if err := conf(e); err != nil {
@@ -188,7 +194,11 @@ func NewHttpHandler(ctx context.Context, h *Handler, configs ...EngineConfig) *E
 func (e *Engine) Broadcast(event string, data any) error {
 	ev := Event{T: event, SelfData: data}
 	ctx := context.Background()
-	e.BroadcastLimiter.Wait(ctx)
+	if e.BroadcastLimiter != nil {
+		if err := e.BroadcastLimiter.Wait(ctx); err != nil {
+			return err
+		}
+	}
 	e.BroadcastHandler(ctx, e, ev)
 	return nil
 }
@@ -198,9 +208,18 @@ func (e *Engine) self(ctx context.Context, sock *Socket, msg Event) {
 	// If the socket is nil, this is broadcast message.
 	if sock == nil {
 		op := engineIterateSockets{resp: make(chan []*Socket, 1)}
-		e.iterateSocketsC <- op
-		for _, socket := range <-op.resp {
-			e.handleEmittedEvent(ctx, socket, msg)
+		select {
+		case e.iterateSocketsC <- op:
+		case <-e.done:
+			return
+		}
+		select {
+		case sockets := <-op.resp:
+			for _, socket := range sockets {
+				e.handleEmittedEvent(ctx, socket, msg)
+			}
+		case <-e.done:
+			return
 		}
 	} else {
 		if err := e.hasSocket(sock); err != nil {
@@ -230,11 +249,19 @@ func (e *Engine) addSocket(sock *Socket, unique bool) bool {
 	op := engineAddSocket{
 		Socket: sock,
 		unique: unique,
-		resp:   make(chan bool),
+		resp:   make(chan bool, 1),
 	}
-	defer close(op.resp)
-	e.addSocketC <- op
-	return <-op.resp
+	select {
+	case e.addSocketC <- op:
+	case <-e.done:
+		return false
+	}
+	select {
+	case ok := <-op.resp:
+		return ok
+	case <-e.done:
+		return false
+	}
 }
 
 // connectSocket registers a new socket for a websocket connection. Every
@@ -273,41 +300,57 @@ func (e *Engine) connectSocket(ctx context.Context, r *http.Request, c *websocke
 func (e *Engine) GetSocket(ID SocketID) (*Socket, error) {
 	op := engineGetSocket{
 		ID:   ID,
-		resp: make(chan *Socket),
-		err:  make(chan error),
+		resp: make(chan *Socket, 1),
+		err:  make(chan error, 1),
 	}
-	defer close(op.resp)
-	defer close(op.err)
-	e.getSocketC <- op
+	select {
+	case e.getSocketC <- op:
+	case <-e.done:
+		return nil, ErrNoSocket
+	}
 	select {
 	case s := <-op.resp:
 		return s, nil
 	case err := <-op.err:
 		return nil, err
+	case <-e.done:
+		return nil, ErrNoSocket
 	}
 }
 
 // DeleteSocket remove a socket from the engine.
 func (e *Engine) DeleteSocket(sock *Socket) {
-	e.deleteSocket(sock, false)
-	// Another connection may have the ID only when the state is gone, or it
-	// would lose its own.
-	defer e.deleteSocket(sock, true)
-	defer sock.deleteState()
-	if err := e.Handler.UnmountHandler(sock); err != nil {
-		slog.Error("socket unmount error", "err", err)
+	removed := e.deleteSocket(sock, false)
+	if removed {
+		// Another connection may have the ID only when the state is gone, or it
+		// would lose its own.
+		defer e.deleteSocket(sock, true)
+	}
+	defer sock.deleteState(removed)
+	if e.Handler != nil && e.Handler.UnmountHandler != nil {
+		if err := e.Handler.UnmountHandler(sock); err != nil {
+			slog.Error("socket unmount error", "err", err)
+		}
 	}
 }
 
-func (e *Engine) deleteSocket(sock *Socket, release bool) {
+func (e *Engine) deleteSocket(sock *Socket, release bool) bool {
 	op := engineDeleteSocket{
 		Socket:  sock,
 		release: release,
-		resp:    make(chan struct{}),
+		resp:    make(chan bool, 1),
 	}
-	defer close(op.resp)
-	e.deleteSocketC <- op
-	<-op.resp
+	select {
+	case e.deleteSocketC <- op:
+	case <-e.done:
+		return false
+	}
+	select {
+	case ok := <-op.resp:
+		return ok
+	case <-e.done:
+		return false
+	}
 }
 
 // CallEvent route an event to the correct handler.
@@ -354,7 +397,7 @@ func (e *Engine) CallParams(ctx context.Context, sock *Socket, msg Event) error 
 		return fmt.Errorf("received params message and could not extract params: %w", err)
 	}
 
-	for _, ph := range e.Handler.paramsHandlers {
+	for _, ph := range e.Handler.getParamsHandlers() {
 		data, err := ph(ctx, sock, params)
 		if err != nil {
 			return fmt.Errorf("handler params handler error: %w", err)
@@ -375,6 +418,17 @@ func (e *Engine) hasSocket(s *Socket) error {
 	return nil
 }
 
+func isWebSocketUpgrade(r *http.Request) bool {
+	for _, val := range r.Header.Values("Upgrade") {
+		for _, tok := range strings.Split(val, ",") {
+			if strings.EqualFold(strings.TrimSpace(tok), "websocket") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // ServeHTTP serves this handler.
 func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/favicon.ico" {
@@ -387,7 +441,7 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	r = takeSocketID(r)
 
 	// Check if we are going to upgrade to a websocket.
-	upgrade := slices.Contains(r.Header["Upgrade"], "websocket")
+	upgrade := isWebSocketUpgrade(r)
 
 	ctx := httpContext(w, r)
 
@@ -420,20 +474,47 @@ func (e *Engine) post(ctx context.Context, w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	uploadDir := filepath.Join(e.UploadStagingLocation, string(sock.ID()))
-	if e.UploadStagingLocation == "" {
-		uploadDir, err = os.MkdirTemp("", string(sock.ID()))
-		if err != nil {
-			e.Handler.ErrorHandler(ctx, fmt.Errorf("%s upload dir creation failed: %w", sock.ID(), err))
-			return
+	var uploadDir string
+	ensureUploadDir := func() (string, error) {
+		if uploadDir != "" {
+			return uploadDir, nil
 		}
+		var mkErr error
+		if e.UploadStagingLocation == "" {
+			uploadDir, mkErr = os.MkdirTemp("", "live-upload-*")
+		} else {
+			if mkErr = os.MkdirAll(e.UploadStagingLocation, 0o700); mkErr == nil {
+				uploadDir, mkErr = os.MkdirTemp(e.UploadStagingLocation, "live-upload-*")
+			}
+		}
+		if mkErr != nil {
+			return "", fmt.Errorf("%s upload dir creation failed: %w", sock.ID(), mkErr)
+		}
+		return uploadDir, nil
 	}
 
 	for _, config := range sock.UploadConfigs() {
-		for _, fileHeader := range r.MultipartForm.File[config.Name] {
+		files := r.MultipartForm.File[config.Name]
+		if len(files) == 0 {
+			continue
+		}
+		if config.MaxFiles > 0 && len(files) > config.MaxFiles {
+			sock.AssignUpload(config.Name, &Upload{Errors: []error{&UploadError{err: ErrUploadTooManyFiles}}})
+			if err := sock.Render(ctx); err != nil {
+				e.Handler.ErrorHandler(ctx, err)
+				return
+			}
+			continue
+		}
+		for _, fileHeader := range files {
+			dir, err := ensureUploadDir()
+			if err != nil {
+				e.Handler.ErrorHandler(ctx, err)
+				return
+			}
 			u := uploadFromFileHeader(fileHeader)
 			sock.AssignUpload(config.Name, u)
-			handleFileUpload(e, sock, config, u, uploadDir, fileHeader)
+			handleFileUpload(e, sock, config, u, dir, fileHeader)
 
 			if err := sock.Render(ctx); err != nil {
 				e.Handler.ErrorHandler(ctx, err)
@@ -451,107 +532,148 @@ func uploadFromFileHeader(fh *multipart.FileHeader) *Upload {
 }
 
 func handleFileUpload(h *Engine, sock *Socket, config *UploadConfig, u *Upload, uploadDir string, fileHeader *multipart.FileHeader) {
+	appendErr := func(err error) {
+		sock.uploadMu.Lock()
+		u.Errors = append(u.Errors, err)
+		sock.uploadMu.Unlock()
+	}
+
 	// Check file claims to be within the max size.
-	if fileHeader.Size > config.MaxSize {
-		u.Errors = append(u.Errors, fmt.Errorf("%s greater than max allowed size of %d", fileHeader.Filename, config.MaxSize))
+	if config.MaxSize > 0 && fileHeader.Size > config.MaxSize {
+		appendErr(&UploadError{additional: fileHeader.Filename, err: ErrUploadTooLarge})
 		return
 	}
 
 	// Open the incoming file.
 	file, err := fileHeader.Open()
 	if err != nil {
-		u.Errors = append(u.Errors, fmt.Errorf("could not open %s for upload: %w", fileHeader.Filename, err))
+		appendErr(fmt.Errorf("could not open %s for upload: %w", fileHeader.Filename, err))
 		return
 	}
 	defer file.Close()
 
 	// Check the actual filetype.
 	buff := make([]byte, 512)
-	_, err = file.Read(buff)
-	if err != nil {
-		u.Errors = append(u.Errors, fmt.Errorf("could not check %s for type: %w", fileHeader.Filename, err))
+	n, err := file.Read(buff)
+	if err != nil && !errors.Is(err, io.EOF) {
+		appendErr(fmt.Errorf("could not check %s for type: %w", fileHeader.Filename, err))
 		return
 	}
-	filetype := http.DetectContentType(buff)
-	allowed := slices.Contains(config.Accept, filetype)
-	if !allowed {
-		u.Errors = append(u.Errors, fmt.Errorf("%s filetype is not allowed", fileHeader.Filename))
+	filetype := http.DetectContentType(buff[:n])
+	if len(config.Accept) > 0 && !slices.Contains(config.Accept, filetype) {
+		appendErr(&UploadError{additional: fileHeader.Filename, err: ErrUploadNotAccepted})
 		return
 	}
+	sock.uploadMu.Lock()
 	u.Type = filetype
+	sock.uploadMu.Unlock()
 
-	// Rewind to start of the
+	// Rewind to start of the file.
 	_, err = file.Seek(0, io.SeekStart)
 	if err != nil {
-		u.Errors = append(u.Errors, fmt.Errorf("%s rewind error: %w", fileHeader.Filename, err))
+		appendErr(fmt.Errorf("%s rewind error: %w", fileHeader.Filename, err))
 		return
 	}
 
-	f, err := os.Create(filepath.Join(uploadDir, fmt.Sprintf("%d%s", time.Now().UnixNano(), filepath.Ext(fileHeader.Filename))))
+	f, err := os.CreateTemp(uploadDir, "upload-*"+filepath.Ext(fileHeader.Filename))
 	if err != nil {
-		u.Errors = append(u.Errors, fmt.Errorf("%s upload file creation failed: %w", fileHeader.Filename, err))
+		appendErr(fmt.Errorf("%s upload file creation failed: %w", fileHeader.Filename, err))
 		return
 	}
-	defer f.Close()
-	u.internalLocation = f.Name()
+	tempPath := f.Name()
+	sock.uploadMu.Lock()
+	u.internalLocation = tempPath
 	u.Name = fileHeader.Filename
+	sock.uploadMu.Unlock()
 
-	written, err := io.Copy(f, io.TeeReader(file, &UploadProgress{Upload: u, Engine: h, Socket: sock}))
-	if err != nil {
-		u.Errors = append(u.Errors, fmt.Errorf("%s upload failed: %w", fileHeader.Filename, err))
+	var reader io.Reader = file
+	if config.MaxSize > 0 {
+		reader = io.LimitReader(file, config.MaxSize+1)
+	}
+	written, copyErr := io.Copy(f, io.TeeReader(reader, &UploadProgress{Upload: u, Engine: h, Socket: sock}))
+	closeErr := f.Close()
+	if copyErr != nil {
+		os.Remove(tempPath)
+		sock.uploadMu.Lock()
+		u.internalLocation = ""
+		sock.uploadMu.Unlock()
+		appendErr(fmt.Errorf("%s upload failed: %w", fileHeader.Filename, copyErr))
 		return
 	}
+	if config.MaxSize > 0 && written > config.MaxSize {
+		os.Remove(tempPath)
+		sock.uploadMu.Lock()
+		u.internalLocation = ""
+		sock.uploadMu.Unlock()
+		appendErr(&UploadError{additional: fileHeader.Filename, err: ErrUploadTooLarge})
+		return
+	}
+	if closeErr != nil {
+		os.Remove(tempPath)
+		sock.uploadMu.Lock()
+		u.internalLocation = ""
+		sock.uploadMu.Unlock()
+		appendErr(fmt.Errorf("%s upload close failed: %w", fileHeader.Filename, closeErr))
+		return
+	}
+	sock.uploadMu.Lock()
 	u.Size = written
+	sock.uploadMu.Unlock()
 }
 
 // get renderer.
 func (e *Engine) get(ctx context.Context, w http.ResponseWriter, r *http.Request) {
-	// Get socket.
-	sock := NewSocket(ctx, e, "")
+	getCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
-	// Write ID to cookie.
-	sock.WriteFlashCookie(w)
+	// Get socket.
+	sock := NewSocket(getCtx, e, "")
 
 	// Run mount, this generates the state for the page we are on.
-	data, err := e.Handler.MountHandler(ctx, sock)
+	data, err := e.Handler.MountHandler(getCtx, sock)
 	if err != nil {
-		e.Handler.ErrorHandler(ctx, err)
+		e.Handler.ErrorHandler(getCtx, err)
 		return
 	}
 	sock.Assign(data)
 
 	// Handle any query parameters that are on the page.
-	for _, ph := range e.Handler.paramsHandlers {
-		data, err := ph(ctx, sock, NewParamsFromRequest(r))
+	for _, ph := range e.Handler.getParamsHandlers() {
+		data, err := ph(getCtx, sock, NewParamsFromRequest(r))
 		if err != nil {
-			e.Handler.ErrorHandler(ctx, err)
+			e.Handler.ErrorHandler(getCtx, err)
 			return
 		}
 		sock.Assign(data)
 	}
 
 	// Render the HTML to display the page.
-	render, err := renderSocket(ctx, e, sock)
+	render, err := renderSocket(getCtx, e, sock)
 	if err != nil {
-		e.Handler.ErrorHandler(ctx, err)
+		e.Handler.ErrorHandler(getCtx, err)
 		return
 	}
 	sock.updateRender(render)
 
 	var page bytes.Buffer
 	if err := html.Render(&page, render); err != nil {
-		e.Handler.ErrorHandler(ctx, err)
+		e.Handler.ErrorHandler(getCtx, err)
 		return
 	}
 	sock.saveRender(page.Bytes())
 
 	var rendered bytes.Buffer
 	if err := renderPage(&rendered, render, sock.ID()); err != nil {
-		e.Handler.ErrorHandler(ctx, err)
+		e.Handler.ErrorHandler(getCtx, err)
 		return
 	}
 
-	w.WriteHeader(200)
+	// Write ID to cookie once mount, params, and render succeed.
+	sock.WriteFlashCookie(w)
+	if w.Header().Get("Content-Type") == "" {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	}
+	w.WriteHeader(http.StatusOK)
 	io.Copy(w, &rendered)
 }
 
@@ -576,6 +698,10 @@ func (e *Engine) serveWS(ctx context.Context, w http.ResponseWriter, r *http.Req
 	c.SetReadLimit(e.MaxMessageSize)
 	{
 		err := e._serveWS(ctx, r, c)
+		if err == nil {
+			c.Close(websocket.StatusGoingAway, "")
+			return
+		}
 		if errors.Is(err, context.Canceled) {
 			return
 		}
@@ -595,8 +721,11 @@ func (e *Engine) serveWS(ctx context.Context, w http.ResponseWriter, r *http.Req
 
 // _serveWS implement the logic for a web socket connection.
 func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Conn) error {
+	wsCtx, wsCancel := context.WithCancel(ctx)
+	defer wsCancel()
+
 	// Register a socket for this connection with the server.
-	sock, page := e.connectSocket(ctx, r, c)
+	sock, page := e.connectSocket(wsCtx, r, c)
 	defer e.DeleteSocket(sock)
 
 	// Tell the client which socket it has, and which page its updates start
@@ -613,9 +742,6 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 		return fmt.Errorf("writing to socket error: %w", err)
 	}
 
-	wsCtx, wsCancel := context.WithCancel(ctx)
-	defer wsCancel()
-
 	// Internal errors.
 	internalErrors := make(chan error)
 
@@ -624,6 +750,12 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 
 	// Closed once the handler has mounted. Events that arrive earlier wait.
 	mounted := make(chan struct{})
+
+	// Separate context for c.Read so parent ctx cancellation lets us send a
+	// StatusGoingAway close frame instead of coder/websocket aborting the TCP
+	// connection with EOF before Close runs.
+	readCtx, readCancel := context.WithCancel(context.Background())
+	defer readCancel()
 
 	// Handle events coming from the websocket connection.
 	go func() {
@@ -644,7 +776,7 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 			}
 		}
 		for {
-			t, d, err := c.Read(wsCtx)
+			t, d, err := c.Read(readCtx)
 			if err != nil {
 				sendInternalErr(err)
 				return
@@ -686,14 +818,12 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 					}
 				}
 				if err := sock.Render(wsCtx); err != nil {
-					if !sendInternalErr(fmt.Errorf("socket handle error: %w", err)) {
-						return
-					}
+					sendInternalErr(fmt.Errorf("socket handle error: %w", err))
+					return
 				}
 				if err := sock.Send(EventAck, nil, WithID(m.ID)); err != nil {
-					if !sendInternalErr(fmt.Errorf("socket send error: %w", err)) {
-						return
-					}
+					sendInternalErr(fmt.Errorf("socket send error: %w", err))
+					return
 				}
 			case websocket.MessageBinary:
 				slog.Warn("binary messages unhandled")
@@ -701,17 +831,16 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 		}
 	}()
 
-	// Run mount again now that eh socket is connected, passing true indicating
-	// a connection has been made.
-	assigns, err := e.Handler.MountHandler(ctx, sock)
+	// Run mount again now that the socket is connected.
+	assigns, err := e.Handler.MountHandler(wsCtx, sock)
 	if err != nil {
 		return fmt.Errorf("socket mount error: %w", err)
 	}
 	sock.Assign(assigns)
 
 	// Run params again now that the socket is connected.
-	for _, ph := range e.Handler.paramsHandlers {
-		data, err := ph(ctx, sock, NewParamsFromRequest(r))
+	for _, ph := range e.Handler.getParamsHandlers() {
+		data, err := ph(wsCtx, sock, NewParamsFromRequest(r))
 		if err != nil {
 			return fmt.Errorf("socket params error: %w", err)
 		}
@@ -721,7 +850,7 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 	// Run render now that we are connected for the first time and we have just
 	// mounted again. This will send any changes since the page was served, or
 	// the whole page if this is a reconnect.
-	if err := sock.Render(ctx); err != nil {
+	if err := sock.Render(wsCtx); err != nil {
 		return fmt.Errorf("socket render error: %w", err)
 	}
 	close(mounted)
@@ -744,17 +873,21 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 			}
 		case err := <-internalErrors:
 			if err != nil {
-				d, err := json.Marshal(err.Error())
-				if err != nil {
-					return fmt.Errorf("writing to socket error: %w", err)
+				if websocket.CloseStatus(err) != -1 || errors.Is(err, context.Canceled) || errors.Is(err, io.EOF) {
+					return err
 				}
-				if err := writeTimeout(ctx, time.Second*5, c, Event{T: EventError, Data: d}); err != nil {
-					return fmt.Errorf("writing to socket error: %w", err)
+				d, merr := json.Marshal(err.Error())
+				if merr != nil {
+					return fmt.Errorf("writing to socket error: %w", merr)
+				}
+				if werr := writeTimeout(ctx, time.Second*5, c, Event{T: EventError, Data: d}); werr != nil {
+					return fmt.Errorf("writing to socket error: %w", werr)
 				}
 				// Something catastrophic has happened.
 				return fmt.Errorf("internal error: %w", err)
 			}
 		case <-ctx.Done():
+			c.Close(websocket.StatusGoingAway, "")
 			return nil
 		}
 	}

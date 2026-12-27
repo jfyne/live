@@ -4,12 +4,12 @@
     "type": "module",
     "description": "An example of importing the live package.",
     "scripts": {
-        "prepare": "npx esbuild --bundle index.js --outfile=main.js"
+        "prepare": "npx esbuild --bundle index.js --outfile=dist/main.js"
     },
     "author": "",
     "license": "MIT",
     "dependencies": {
-        "@jfyne/live": "^0.16.3",
+        "@jfyne/live": "^0.16.4",
         "alpinejs": "^2.8.1"
     },
     "devDependencies": {

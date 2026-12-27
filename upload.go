@@ -90,12 +90,22 @@ type UploadProgress struct {
 // Write interface to track progress of an upload.
 func (u *UploadProgress) Write(p []byte) (n int, err error) {
 	n = len(p)
-	u.Upload.bytesRead += int64(n)
-	u.Upload.Progress = float32(u.Upload.bytesRead) / float32(u.Upload.Size)
-	if rerr := u.Socket.Render(context.Background()); rerr != nil {
-		slog.Error("error in upload progress", "err", rerr)
+	if u.Socket != nil {
+		u.Socket.uploadMu.Lock()
 	}
-	return
+	u.Upload.bytesRead += int64(n)
+	if u.Upload.Size > 0 {
+		u.Upload.Progress = float32(u.Upload.bytesRead) / float32(u.Upload.Size)
+	} else {
+		u.Upload.Progress = 1
+	}
+	if u.Socket != nil {
+		u.Socket.uploadMu.Unlock()
+		if rerr := u.Socket.Render(context.Background()); rerr != nil {
+			slog.Error("error in upload progress", "err", rerr)
+		}
+	}
+	return n, nil
 }
 
 // ValidateUploads checks proposed uploads for errors, should be called
@@ -115,7 +125,7 @@ func ValidateUploads(s *Socket, p Params) {
 			s.AssignUpload(c.Name, &Upload{Errors: []error{ErrUploadNotFound}})
 			continue
 		}
-		if len(uploads) > c.MaxFiles {
+		if c.MaxFiles > 0 && len(uploads) > c.MaxFiles {
 			s.AssignUpload(c.Name, &Upload{Errors: []error{&UploadError{err: ErrUploadTooManyFiles}}})
 		}
 		for _, u := range uploads {
@@ -126,24 +136,26 @@ func ValidateUploads(s *Socket, p Params) {
 			}
 			u := &Upload{
 				Name: mapString(f, "name"),
-				Size: int64(mapInt(f, "size")),
+				Size: mapInt64(f, "size"),
 				Type: mapString(f, "type"),
 			}
 
 			// Check size.
-			if u.Size > c.MaxSize {
+			if c.MaxSize > 0 && u.Size > c.MaxSize {
 				u.Errors = append(u.Errors, &UploadError{err: ErrUploadTooLarge})
 			}
 
 			// Check Accept.
-			accepted := false
-			for _, a := range c.Accept {
-				if u.Type == a {
-					accepted = true
+			if len(c.Accept) > 0 {
+				accepted := false
+				for _, a := range c.Accept {
+					if u.Type == a {
+						accepted = true
+					}
 				}
-			}
-			if !accepted {
-				u.Errors = append(u.Errors, &UploadError{err: ErrUploadNotAccepted})
+				if !accepted {
+					u.Errors = append(u.Errors, &UploadError{err: ErrUploadNotAccepted})
+				}
 			}
 			s.AssignUpload(c.Name, u)
 		}

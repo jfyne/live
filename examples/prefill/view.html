@@ -15,11 +15,11 @@
 
 <!-- Forms require an ID so that we can track changes in them -->
 <form id="test-form" live-change="validate" live-submit="save">
-    <span>
+    <div>
         {{ if len .Assigns.Validation }}
         <div>{{ .Assigns.Validation }}</div>
         {{ end }}
-    </span>
+    </div>
     <div>
         <label>
             Name

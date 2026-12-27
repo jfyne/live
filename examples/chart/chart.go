@@ -2,37 +2,49 @@ package main
 
 import (
 	"context"
-	"html/template"
-	"log"
+	_ "embed"
+	"fmt"
 	"log/slog"
-	"math/rand"
+	"math/rand/v2"
 	"net/http"
+	"os"
+	"os/signal"
+	"slices"
+	"syscall"
 	"time"
 
 	"github.com/jfyne/live"
+	"github.com/jfyne/live/examples"
 )
 
-const (
-	regenerate = "regenerate"
-)
+const regenerate = "regenerate"
+
+//go:embed view.html
+var viewHTML string
 
 type RandomEngine struct {
 	*live.Engine
 }
 
-func NewRandomEngine(h *live.Handler) *RandomEngine {
-	e := &RandomEngine{
-		live.NewHttpHandler(context.Background(), h),
+func NewRandomEngine(ctx context.Context, h *live.Handler) *RandomEngine {
+	return &RandomEngine{
+		live.NewHttpHandler(ctx, h),
 	}
-	return e
 }
 
-func (e *RandomEngine) Start() {
+func (e *RandomEngine) Start(ctx context.Context, interval time.Duration) {
 	go func() {
-		ticker := time.NewTicker(2 * time.Second)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
 		for {
-			<-ticker.C
-			e.Broadcast(regenerate, rand.Perm(9))
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if err := e.Broadcast(regenerate, rand.Perm(9)); err != nil {
+					slog.Error("broadcast chart update failed", "err", err)
+				}
+			}
 		}
 	}()
 }
@@ -41,51 +53,67 @@ type chartData struct {
 	Sales []int
 }
 
-func newChartData(s *live.Socket) *chartData {
-	d, ok := s.Assigns().(*chartData)
+func chartDataFromSocket(s *live.Socket) chartData {
+	d, ok := s.Assigns().(chartData)
 	if !ok {
-		return &chartData{
-			Sales: rand.Perm(9),
-		}
+		return chartData{Sales: rand.Perm(9)}
 	}
 	return d
 }
 
-func main() {
-	t, err := template.ParseFiles("root.html", "chart/view.html")
+func newHandler() (*live.Handler, error) {
+	t, err := examples.ParseTemplates(viewHTML)
 	if err != nil {
-		log.Fatal(err)
+		return nil, err
 	}
 
 	h := live.NewHandler(live.WithTemplateRenderer(t))
 
-	// Set the mount function for this handler.
 	h.MountHandler = func(ctx context.Context, s *live.Socket) (any, error) {
-		// This will initialise the chart data if needed.
-		return newChartData(s), nil
+		return chartDataFromSocket(s), nil
 	}
 
-	// Client side events.
-
-	// Regenerate event, creates new random sales data.
+	// Server side events.
+	// Regenerate event updates the chart with new sales data.
 	h.HandleSelf(regenerate, func(ctx context.Context, s *live.Socket, d any) (any, error) {
-		// Get this sockets counter struct.
-		c := newChartData(s)
-
-		// Generate new sales data.
-		c.Sales = d.([]int)
-
-		// Set the new chart data back to the socket.
-		return c, nil
+		sales, ok := d.([]int)
+		if !ok {
+			return s.Assigns(), fmt.Errorf("expected []int for regenerate, got %T", d)
+		}
+		return chartData{Sales: slices.Clone(sales)}, nil
 	})
 
-	e := NewRandomEngine(h)
-	e.Start()
+	return h, nil
+}
 
-	// Run the server.
-	http.Handle("/", e)
-	http.Handle("/live.js", live.Javascript{})
-	http.Handle("/auto.js.map", live.JavascriptMap{})
-	slog.Info("server", "link", "http://localhost:8080")
-	http.ListenAndServe(":8080", nil)
+func newMux(ctx context.Context, interval time.Duration) (http.Handler, *RandomEngine, error) {
+	h, err := newHandler()
+	if err != nil {
+		return nil, nil, err
+	}
+	e := NewRandomEngine(ctx, h)
+	e.Start(ctx, interval)
+
+	mux := http.NewServeMux()
+	mux.Handle("/", e)
+	mux.Handle("/live.js", live.Javascript{})
+	mux.Handle("/auto.js.map", live.JavascriptMap{})
+	return mux, e, nil
+}
+
+func run(ctx context.Context) error {
+	mux, _, err := newMux(ctx, 2*time.Second)
+	if err != nil {
+		return err
+	}
+	return examples.Serve(ctx, ":8080", mux)
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx); err != nil {
+		slog.Error("server error", "err", err)
+		os.Exit(1)
+	}
 }

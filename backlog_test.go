@@ -210,3 +210,30 @@ func TestBurstDoesNotCloseConnection(t *testing.T) {
 		next++
 	}
 }
+
+func TestMergePatchesEdgeCases(t *testing.T) {
+	// Non-patch event or non-zero ID cannot merge.
+	to := Event{T: "other", Data: []byte(`[{"a":1}]`)}
+	if mergePatches(&to, Event{T: EventPatch, Data: []byte(`[{"a":2}]`)}) {
+		t.Error("should not merge non-patch target")
+	}
+	to = Event{T: EventPatch, ID: 1, Data: []byte(`[{"a":1}]`)}
+	if mergePatches(&to, Event{T: EventPatch, Data: []byte(`[{"a":2}]`)}) {
+		t.Error("should not merge event with non-zero ID")
+	}
+	// Exceeding maxMergedPatchSize cannot merge.
+	big := []byte(`["` + strings.Repeat("a", maxMergedPatchSize) + `"]`)
+	to = Event{T: EventPatch, Data: []byte(`[{"a":1}]`)}
+	if mergePatches(&to, Event{T: EventPatch, Data: big}) {
+		t.Error("should not merge beyond maxMergedPatchSize")
+	}
+	// Empty or non-array JSON cannot merge.
+	to = Event{T: EventPatch, Data: []byte(`[]`)}
+	if mergePatches(&to, Event{T: EventPatch, Data: []byte(`[{"a":2}]`)}) {
+		t.Error("should not merge empty array")
+	}
+	to = Event{T: EventPatch, Data: []byte(`{}`)}
+	if mergePatches(&to, Event{T: EventPatch, Data: []byte(`[{"a":2}]`)}) {
+		t.Error("should not merge non-array JSON")
+	}
+}

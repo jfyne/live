@@ -2,8 +2,8 @@ package live
 
 import (
 	"context"
-	"log"
 	"log/slog"
+	"slices"
 	"sync"
 )
 
@@ -33,7 +33,7 @@ func NewPubSub(ctx context.Context, t PubSubTransport) *PubSub {
 	}
 	go func(ctx context.Context, ps *PubSub) {
 		if err := t.Listen(ctx, ps); err != nil {
-			log.Fatalf("could not listen on pubsub: %v", err)
+			slog.Error("could not listen on pubsub", "err", err)
 		}
 	}(ctx, p)
 	return p
@@ -63,8 +63,9 @@ func (p *PubSub) Subscribe(topic string, h *Engine) {
 func (p *PubSub) Receive(topic string, msg Event) {
 	ctx := context.Background()
 	p.handlersMu.RLock()
-	defer p.handlersMu.RUnlock()
-	for _, node := range p.handlers[topic] {
+	nodes := slices.Clone(p.handlers[topic])
+	p.handlersMu.RUnlock()
+	for _, node := range nodes {
 		node.self(ctx, nil, msg)
 	}
 }
@@ -90,8 +91,12 @@ func NewLocalTransport() *LocalTransport {
 
 // Publish send a message to all handlers subscribed to a topic.
 func (l *LocalTransport) Publish(ctx context.Context, topic string, msg Event) error {
-	l.queue <- TransportMessage{Topic: topic, Msg: msg}
-	return nil
+	select {
+	case l.queue <- TransportMessage{Topic: topic, Msg: msg}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // Listen listen for new published messages.

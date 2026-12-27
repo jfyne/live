@@ -2,17 +2,17 @@ package components
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/jfyne/live"
 	"github.com/jfyne/live/page"
 )
 
-const (
-	tick = "tick"
-)
+const tick = "tick"
 
 // ClockState the state we are tracking per clock.
 type ClockState struct {
@@ -26,43 +26,45 @@ func (c ClockState) FormattedTime() string {
 	return c.Time.Format("15:04:05")
 }
 
-// Update the states time.
-func (c *ClockState) Update(t time.Time) {
-	c.Time = t.In(c.loc)
+// Update returns a new ClockState with the given time in the clock's location.
+func (c *ClockState) Update(t time.Time) *ClockState {
+	return &ClockState{
+		TZ:   c.TZ,
+		Time: t.In(c.loc),
+		loc:  c.loc,
+	}
 }
 
 // NewClockState create a new clock state from a timezone string.
 func NewClockState(timezone string) (*ClockState, error) {
+	if strings.TrimSpace(timezone) == "" {
+		return nil, errors.New("timezone is required")
+	}
 	location, err := time.LoadLocation(timezone)
 	if err != nil {
 		return nil, err
 	}
-	now := time.Now().In(location)
-	c := &ClockState{
-		Time: now,
+	return &ClockState{
+		Time: time.Now().In(location),
 		loc:  location,
 		TZ:   timezone,
-	}
-	return c, nil
+	}, nil
 }
 
 // clockRegister register the clocks events.
 func clockRegister(c *page.Component) error {
-	// The clock listens for a tick event, then sends a new one after a second. On this
-	// event it updates its own time.
+	// The clock listens for a tick event and updates its state without
+	// mutating the previous snapshot.
 	c.HandleSelf(tick, func(ctx context.Context, d any) (any, error) {
 		clock, ok := c.State.(*ClockState)
 		if !ok {
 			return nil, fmt.Errorf("no clock data")
 		}
-		clock.Update(d.(time.Time))
-
-		go func(sock *live.Socket) {
-			time.Sleep(1 * time.Second)
-			c.Self(ctx, sock, tick, time.Now())
-		}(c.Socket)
-
-		return clock, nil
+		now, ok := d.(time.Time)
+		if !ok {
+			return clock, fmt.Errorf("expected time.Time for tick, got %T", d)
+		}
+		return clock.Update(now), nil
 	})
 	return nil
 }
@@ -70,18 +72,30 @@ func clockRegister(c *page.Component) error {
 // clockMount initialise the clock component.
 func clockMount(timezone string) page.MountHandler {
 	return func(ctx context.Context, c *page.Component) error {
-		// If we are mounting on connection send the first tick event.
-		if c.Socket.Connected() {
-			go func() {
-				time.Sleep(1 * time.Second)
-				c.Self(ctx, c.Socket, tick, time.Now())
-			}()
-		}
 		state, err := NewClockState(timezone)
 		if err != nil {
 			return err
 		}
 		c.State = state
+
+		// Only start ticking after the timezone validates and on a live
+		// websocket connection; the single ticker stops on disconnect.
+		if c.Socket.Connected() {
+			go func() {
+				ticker := time.NewTicker(time.Second)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case now := <-ticker.C:
+						if err := c.Self(ctx, c.Socket, tick, now); err != nil {
+							return
+						}
+					}
+				}
+			}()
+		}
 		return nil
 	}
 }

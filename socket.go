@@ -59,6 +59,7 @@ type Socket struct {
 	uploads       UploadContext
 
 	selfChan chan socketSelfOp
+	done     chan struct{}
 
 	// stateMu guards the state of this socket in the store.
 	stateMu      sync.Mutex
@@ -111,7 +112,7 @@ func NewSocketFromRequest(ctx context.Context, e *Engine, r *http.Request) (*Soc
 // takeSocketID moves the socket ID a page sent in its URL to the context of the
 // request, so that handlers only see the query parameters of the page.
 func takeSocketID(r *http.Request) *http.Request {
-	if r.URL.RawQuery == "" {
+	if r == nil || r.URL == nil || r.URL.RawQuery == "" {
 		return r
 	}
 	parts := strings.Split(r.URL.RawQuery, "&")
@@ -158,6 +159,9 @@ func renderPage(w io.Writer, page *html.Node, id SocketID) error {
 }
 
 func findBody(node *html.Node) *html.Node {
+	if node == nil {
+		return nil
+	}
 	if node.Type == html.ElementNode && node.Data == "body" {
 		return node
 	}
@@ -201,6 +205,7 @@ func newSocket(e *Engine, withID SocketID) *Socket {
 		uploadConfigs: []*UploadConfig{},
 		msgs:          make(chan Event, maxMessageBufferSize),
 		selfChan:      make(chan socketSelfOp),
+		done:          make(chan struct{}),
 	}
 	if withID == "" {
 		s.id = SocketID(NewID())
@@ -260,16 +265,19 @@ func (s *Socket) Assign(data any) {
 	s.engine.socketStateStore.Set(s.id, state, ttl)
 }
 
-// deleteState removes the state of this socket. The socket can't read or write
-// state after that, as a new connection may have its ID.
-func (s *Socket) deleteState() {
+// deleteState marks this socket deleted and, when remove is true, removes its
+// state from the store. The socket can't read or write state after that, as a
+// new connection may have its ID.
+func (s *Socket) deleteState(remove bool) {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	if s.stateDeleted {
 		return
 	}
 	s.stateDeleted = true
-	s.engine.socketStateStore.Delete(s.id)
+	if remove && s.engine != nil && s.engine.socketStateStore != nil {
+		s.engine.socketStateStore.Delete(s.id)
+	}
 }
 
 // Connected returns if this socket is connected via the websocket.
@@ -282,19 +290,32 @@ func (s *Socket) Connected() bool {
 func (s *Socket) Self(ctx context.Context, event string, data any) error {
 	op := socketSelfOp{
 		Event: Event{T: event, SelfData: data},
-		resp:  make(chan bool),
-		err:   make(chan error),
+		resp:  make(chan bool, 1),
+		err:   make(chan error, 1),
 	}
-	s.selfChan <- op
+	select {
+	case s.selfChan <- op:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.done:
+		return ErrNoSocket
+	}
 	select {
 	case <-op.resp:
 		return nil
 	case err := <-op.err:
 		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.done:
+		return ErrNoSocket
 	}
 }
 
 func (s *Socket) operate(ctx context.Context) {
+	if s.done != nil {
+		defer close(s.done)
+	}
 	for {
 		select {
 		case op := <-s.selfChan:
@@ -338,6 +359,9 @@ func (s *Socket) PatchURL(values url.Values) {
 // Redirect sends a redirect event to the client. This will trigger the browser to
 // redirect to a URL.
 func (s *Socket) Redirect(u *url.URL) {
+	if u == nil {
+		return
+	}
 	s.Send(EventRedirect, u.String())
 }
 
@@ -364,7 +388,14 @@ func (s *Socket) Uploads() UploadContext {
 	out := make(UploadContext, len(s.uploads))
 	for k, v := range s.uploads {
 		cp := make([]*Upload, len(v))
-		copy(cp, v)
+		for i, u := range v {
+			if u == nil {
+				continue
+			}
+			clone := *u
+			clone.Errors = slices.Clone(u.Errors)
+			cp[i] = &clone
+		}
 		out[k] = cp
 	}
 	return out
@@ -380,10 +411,12 @@ func (s *Socket) AssignUpload(config string, upload *Upload) {
 	if _, ok := s.uploads[config]; !ok {
 		s.uploads[config] = []*Upload{}
 	}
-	for idx, u := range s.uploads[config] {
-		if u.Name == upload.Name {
-			s.uploads[config][idx] = upload
-			return
+	if upload.Name != "" {
+		for idx, u := range s.uploads[config] {
+			if u.Name == upload.Name {
+				s.uploads[config][idx] = upload
+				return
+			}
 		}
 	}
 	s.uploads[config] = append(s.uploads[config], upload)
@@ -407,7 +440,7 @@ func (s *Socket) ClearUpload(config string, upload *Upload) {
 		return
 	}
 	for idx, u := range s.uploads[config] {
-		if u.Name == upload.Name {
+		if u == upload || (upload.Name != "" && u.Name == upload.Name) {
 			s.uploads[config] = slices.Delete(s.uploads[config], idx, idx+1)
 			return
 		}

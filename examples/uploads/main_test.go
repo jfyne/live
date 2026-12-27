@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"image"
 	"image/png"
 	"net/http/httptest"
@@ -69,6 +70,11 @@ func TestCustomError(t *testing.T) {
 	}
 	if got := customError(&live.Upload{}, errors.New("boom")); got != "boom" {
 		t.Errorf("got %q, want boom", got)
+	}
+	// An error that names the file already does not name it twice.
+	named := fmt.Errorf("pic.png: %w", live.ErrUploadNotAccepted)
+	if got := customError(u, named); got != "pic.png - upload not accepted" {
+		t.Errorf("got %q, want the file named once", got)
 	}
 }
 

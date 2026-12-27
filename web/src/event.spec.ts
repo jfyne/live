@@ -1,4 +1,6 @@
-import { LiveElement } from "./element";
+import assert from "node:assert/strict";
+import { after, beforeEach, test } from "node:test";
+import { elementHook } from "./element.ts";
 import {
     ClassConnected,
     ClassDisconnected,
@@ -12,64 +14,92 @@ import {
     EventReconnected,
     EventUpdated,
     LiveEvent,
-} from "./event";
-import { Socket } from "./socket";
+} from "./event.ts";
+import type { HookContext } from "./interop.ts";
+import { setupDOM, teardownDOM } from "./test-dom.ts";
 
 beforeEach(() => {
-    document.body.innerHTML = "";
-    document.body.className = "";
+    setupDOM();
 });
 
-test("LiveElement.hook handles elements and non-elements", () => {
+after(teardownDOM);
+
+test("elementHook handles elements and non-elements", () => {
     const el = document.createElement("div");
-    expect(LiveElement.hook(el)).toBeNull();
+    assert.equal(elementHook(el), null);
     el.setAttribute("live-hook", "demo");
-    expect(LiveElement.hook(el)).toBe("demo");
-    expect(LiveElement.hook(document.createTextNode("x") as any)).toBeNull();
+    assert.equal(elementHook(el), "demo");
+    assert.equal(elementHook(document.createTextNode("x")), null);
+    assert.equal(elementHook(null), null);
+    assert.equal(elementHook(undefined), null);
 });
 
-test("LiveEvent serializes, parses, and increments IDs", () => {
+test("LiveEvent serializes, parses, increments IDs, and rejects invalid wire payloads", () => {
     const id1 = LiveEvent.GetID();
     const id2 = LiveEvent.GetID();
-    expect(id2).toBe(id1 + 1);
+    assert.equal(id2, id1 + 1);
 
     const e = new LiveEvent("ping", { n: 1 });
-    expect(e.id).toBe(0);
+    assert.equal(e.id, 0);
     const parsed = LiveEvent.fromMessage(e.serialize());
-    expect(parsed.typ).toBe("ping");
-    expect(parsed.data).toEqual({ n: 1 });
-    expect(parsed.id).toBe(0);
+    assert.equal(parsed.typ, "ping");
+    assert.deepEqual(parsed.data, { n: 1 });
+    assert.equal(parsed.id, 0);
+
+    assert.throws(() => LiveEvent.fromMessage("not-json"));
+    assert.throws(() => LiveEvent.fromMessage("null"), TypeError);
+    assert.throws(() => LiveEvent.fromMessage('{"d":1}'), TypeError);
 });
 
-test("EventDispatch runs all hooks, DOM callback, pushEvent, and handleEvent", () => {
+test("EventDispatch runs typed hooks, DOM callback, pushEvent, handleEvent, and auto-unsubscribes on destroy", () => {
     const calls: string[] = [];
-    const sendSpy = jest.spyOn(Socket, "send").mockImplementation(() => {});
-    const onBeforeElUpdated = jest.fn();
+    const sent: LiveEvent[] = [];
+    let onBeforeCalls = 0;
 
-    EventDispatch.init(
+    const dispatch = new EventDispatch(
         {
             full: {
-                mounted: function (this: any) {
+                mounted(this: HookContext) {
                     calls.push("mounted");
+                    assert.equal(this.el.getAttribute("live-hook"), "full");
                     this.pushEvent(new LiveEvent("ev-obj", { a: 1 }));
                     this.pushEvent({ t: "ev-plain", d: { b: 2 }, i: 7 });
-                    this.handleEvent("srv", (d: any) =>
-                        calls.push(`srv:${d}`)
-                    );
-                    this.handleEvent("srv", (d: any) =>
-                        calls.push(`srv2:${d}`)
-                    );
+                    this.handleEvent("srv", (d) => calls.push(`srv:${String(d)}`));
+                    const off = this.handleEvent("srv", (d) => calls.push(`srv2:${String(d)}`));
+                    this.handleEvent("once", (d) => {
+                        calls.push(`once:${String(d)}`);
+                        off();
+                    });
                 },
-                beforeUpdate: () => calls.push("beforeUpdate"),
-                updated: () => calls.push("updated"),
-                beforeDestroy: () => calls.push("beforeDestroy"),
-                destroyed: () => calls.push("destroyed"),
-                disconnected: () => calls.push("disconnected"),
-                reconnected: () => calls.push("reconnected"),
+                beforeUpdate() {
+                    calls.push("beforeUpdate");
+                },
+                updated() {
+                    calls.push("updated");
+                },
+                beforeDestroy() {
+                    calls.push("beforeDestroy");
+                },
+                destroyed() {
+                    calls.push("destroyed");
+                },
+                disconnected() {
+                    calls.push("disconnected");
+                },
+                reconnected() {
+                    calls.push("reconnected");
+                },
             },
             empty: {},
         },
-        { onBeforeElUpdated }
+        {
+            onBeforeElUpdated: () => {
+                onBeforeCalls++;
+            },
+        },
+        {
+            send: (ev) => sent.push(ev),
+        },
     );
 
     const el = document.createElement("div");
@@ -77,7 +107,7 @@ test("EventDispatch runs all hooks, DOM callback, pushEvent, and handleEvent", (
     document.body.appendChild(el);
 
     const eventsSeen: string[] = [];
-    [
+    for (const ev of [
         EventMounted,
         EventBeforeUpdate,
         EventUpdated,
@@ -85,64 +115,108 @@ test("EventDispatch runs all hooks, DOM callback, pushEvent, and handleEvent", (
         EventDestroyed,
         EventDisconnected,
         EventReconnected,
-    ].forEach((ev) => el.addEventListener(ev, () => eventsSeen.push(ev)));
+    ]) {
+        el.addEventListener(ev, () => eventsSeen.push(ev));
+    }
 
     const plain = document.createElement("div");
     const emptyHook = document.createElement("div");
     emptyHook.setAttribute("live-hook", "empty");
     const missingHook = document.createElement("div");
     missingHook.setAttribute("live-hook", "does-not-exist");
-    document.body.appendChild(plain);
-    document.body.appendChild(emptyHook);
-    document.body.appendChild(missingHook);
+    const protoHook = document.createElement("div");
+    protoHook.setAttribute("live-hook", "toString");
+    const ctorHook = document.createElement("div");
+    ctorHook.setAttribute("live-hook", "constructor");
+    document.body.append(plain, emptyHook, missingHook, protoHook, ctorHook);
 
-    // Unregistered live-hook names must not throw.
-    EventDispatch.mounted(plain);
-    EventDispatch.mounted(emptyHook);
-    EventDispatch.mounted(missingHook);
-    EventDispatch.beforeUpdate(plain, plain);
-    EventDispatch.beforeUpdate(missingHook, plain);
-    EventDispatch.updated(plain);
-    EventDispatch.updated(missingHook);
-    EventDispatch.beforeDestroy(plain);
-    EventDispatch.beforeDestroy(missingHook);
-    EventDispatch.destroyed(plain);
-    EventDispatch.destroyed(missingHook);
+    // Unregistered and prototype-key hook names must not throw or invoke Object.prototype methods.
+    dispatch.mounted(plain);
+    dispatch.mounted(emptyHook);
+    dispatch.mounted(missingHook);
+    dispatch.mounted(protoHook);
+    dispatch.mounted(ctorHook);
+    dispatch.beforeUpdate(plain, plain);
+    dispatch.beforeUpdate(missingHook, plain);
+    dispatch.updated(plain);
+    dispatch.updated(missingHook);
+    dispatch.beforeDestroy(plain);
+    dispatch.beforeDestroy(missingHook);
+    dispatch.destroyed(plain);
+    dispatch.destroyed(missingHook);
 
-    EventDispatch.mounted(el);
-    EventDispatch.beforeUpdate(el, plain);
-    EventDispatch.updated(el);
-    EventDispatch.beforeDestroy(el);
-    EventDispatch.destroyed(el);
-    EventDispatch.disconnected();
-    EventDispatch.reconnected();
-    EventDispatch.error();
+    dispatch.mounted(el);
+    dispatch.beforeUpdate(el, plain);
+    dispatch.updated(el);
+    dispatch.disconnected();
+    dispatch.reconnected();
+    dispatch.error();
 
-    EventDispatch.handleEvent(new LiveEvent("srv", "ok"));
-    EventDispatch.handleEvent(new LiveEvent("unhandled", "nope"));
+    dispatch.handleEvent(new LiveEvent("srv", "first"));
+    dispatch.handleEvent(new LiveEvent("once", "cut"));
+    dispatch.handleEvent(new LiveEvent("srv", "second"));
+    dispatch.handleEvent(new LiveEvent("unhandled", "nope"));
 
-    expect(calls).toEqual([
+    // Destroying el must auto-unsubscribe all remaining handleEvent listeners.
+    dispatch.beforeDestroy(el);
+    dispatch.destroyed(el);
+    dispatch.handleEvent(new LiveEvent("srv", "after-destroy"));
+
+    assert.deepEqual(calls, [
         "mounted",
         "beforeUpdate",
         "updated",
-        "beforeDestroy",
-        "destroyed",
         "disconnected",
         "reconnected",
-        "srv:ok",
-        "srv2:ok",
+        "srv:first",
+        "srv2:first",
+        "once:cut",
+        "srv:second",
+        "beforeDestroy",
+        "destroyed",
     ]);
-    expect(eventsSeen).toHaveLength(7);
-    expect(onBeforeElUpdated).toHaveBeenCalled();
-    expect(sendSpy).toHaveBeenCalledWith(
-        expect.objectContaining({ typ: "ev-obj", data: { a: 1 } })
-    );
-    expect(sendSpy).toHaveBeenCalledWith(
-        expect.objectContaining({ typ: "ev-plain", data: { b: 2 }, id: 7 })
-    );
-    expect(document.body.classList.contains(ClassConnected)).toBe(true);
-    expect(document.body.classList.contains(ClassDisconnected)).toBe(false);
-    expect(document.body.classList.contains(ClassError)).toBe(true);
+    assert.equal(eventsSeen.length, 7);
+    assert.ok(onBeforeCalls >= 1);
+    assert.equal(sent.length, 2);
+    assert.equal(sent[0].typ, "ev-obj");
+    assert.deepEqual(sent[0].data, { a: 1 });
+    assert.equal(sent[1].typ, "ev-plain");
+    assert.deepEqual(sent[1].data, { b: 2 });
+    assert.equal(sent[1].id, 7);
+    assert.equal(document.body.classList.contains(ClassConnected), true);
+    assert.equal(document.body.classList.contains(ClassDisconnected), false);
+    assert.equal(document.body.classList.contains(ClassError), true);
+});
 
-    sendSpy.mockRestore();
+test("shared handleEvent callback fires once per registration and unsubscribes independently", () => {
+    let calls = 0;
+    const cb = () => {
+        calls++;
+    };
+    const dispatch = new EventDispatch({
+        h: {
+            mounted() {
+                this.handleEvent("x", cb);
+            },
+        },
+    });
+    const a = document.createElement("div");
+    a.setAttribute("live-hook", "h");
+    const b = document.createElement("div");
+    b.setAttribute("live-hook", "h");
+    document.body.append(a, b);
+
+    dispatch.mountSubtree(document.body);
+    dispatch.handleEvent(new LiveEvent("x", 1));
+    assert.equal(calls, 2);
+
+    dispatch.destroyed(a);
+    calls = 0;
+    dispatch.handleEvent(new LiveEvent("x", 2));
+    assert.equal(calls, 1);
+
+    dispatch.destroyed(b);
+    calls = 0;
+    dispatch.handleEvent(new LiveEvent("x", 3));
+    assert.equal(calls, 0);
 });

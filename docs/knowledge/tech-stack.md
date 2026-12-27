@@ -2,29 +2,30 @@
 
 ## Languages
 
-- **Go 1.23+**: Backend framework implementation with toolchain 1.24.0
-- **TypeScript/JavaScript**: Browser client library for WebSocket communication and DOM patching
+- **Go 1.25+**: Backend framework implementation
+- **TypeScript 7 / JavaScript (ESM)**: Browser client library for WebSocket communication, WeakMap-tracked event handling, and DOM patching
 
 ## Key Dependencies
 
 ### Go Dependencies (Minimal, stdlib-focused)
-- `github.com/coder/websocket v1.8.13` - WebSocket protocol implementation
-- `github.com/rs/xid v1.6.0` - Unique ID generation for sessions
-- `golang.org/x/net v0.39.0` - HTML parsing utilities
-- `golang.org/x/time v0.11.0` - Rate limiting support
-- `github.com/google/go-cmp v0.7.0` - Testing comparisons
+- `github.com/coder/websocket` - WebSocket protocol implementation
+- `github.com/rs/xid` - Unique ID generation for sessions
+- `golang.org/x/net` - HTML parsing utilities
+- `golang.org/x/time` - Rate limiting support
+- `github.com/google/go-cmp` - Testing comparisons
 
-### TypeScript/JavaScript Dependencies
-- **esbuild** - Fast TypeScript bundler
-- **Jest** + **ts-jest** - Testing framework
-- **TypeScript** - Type-safe client library
-- **Prettier** - Code formatting
+### TypeScript/JavaScript Dependencies (Dev-only, 0 runtime deps)
+- **TypeScript 7** (native Go compiler) - Type-checking and `.d.ts`/ESM emit
+- **esbuild** - Fast Go bundler and minifier
+- **oxlint** - Fast Rust linter
+- **oxfmt** - Fast Rust Prettier-compatible formatter
+- **node:test** + **happy-dom** - Lightweight unit testing using Node 22+ native type-stripping
 
 ## Build Tools
 
 - **go generate** - Embeds web assets into Go binary
-- **esbuild** - Bundles TypeScript client library
-- **just** - Build automation (justfile)
+- **esbuild** - Bundles TypeScript client library into `web/browser/auto.js`
+- **just** - Build automation (`justfile`)
 - **embedmd** - Embeds code examples in README
 
 ## External Integrations

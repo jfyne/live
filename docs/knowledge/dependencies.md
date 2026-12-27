@@ -3,39 +3,40 @@
 ## Core Framework Dependencies (Go)
 
 ### WebSocket Communication
-- `github.com/coder/websocket v1.8.13` - WebSocket protocol implementation for real-time client-server communication
+- `github.com/coder/websocket` - WebSocket protocol implementation for real-time client-server communication
 
 ### Utilities
-- `github.com/rs/xid v1.6.0` - Fast unique ID generation for session tracking
-- `golang.org/x/net v0.39.0` - HTML parsing utilities for DOM manipulation
-- `golang.org/x/time v0.11.0` - Rate limiting support for event throttling/debouncing
+- `github.com/rs/xid` - Fast unique ID generation for session tracking
+- `golang.org/x/net` - HTML parsing utilities for DOM manipulation
+- `golang.org/x/time` - Rate limiting support for event throttling/debouncing
 
 ### Testing
-- `github.com/google/go-cmp v0.7.0` - Deep comparison utilities for test assertions
+- `github.com/google/go-cmp` - Deep comparison utilities for test assertions
 
 ## Client Library Dependencies (TypeScript/JavaScript)
 
+Zero runtime dependencies. All dev dependencies are lean and native (Go/Rust/Node):
+
 ### Build & Bundle
-- `esbuild` - Fast TypeScript compiler and bundler
-- `typescript` - Type-safe client library development
+- `typescript` (v7+, native Go compiler) - Type-checking and ESM/declaration emit
+- `esbuild` (Go bundler) - Bundles and minifies `browser/auto.js` + sourcemap
+
+### Linting & Formatting
+- `oxlint` (Rust linter) - Fast static analysis for source and tests
+- `oxfmt` (Rust formatter) - Prettier-compatible formatting and CI check
 
 ### Testing
-- `jest` - JavaScript testing framework
-- `ts-jest` - TypeScript support for Jest
-- `@types/*` - TypeScript type definitions
-
-### Development
-- `prettier` - Code formatting
-- `npm-run-all` - Parallel script execution
+- Node.js built-in `node:test` and `node:assert/strict` (with native TypeScript type-stripping on Node 22+)
+- `happy-dom` - Lightweight DOM implementation for unit tests
 
 ## Standard Library Usage
 
 Heavy reliance on Go stdlib:
 - `html/template` - Server-side HTML rendering
-- `net/http` - HTTP server and routing (framework is http.Handler compatible)
+- `net/http` - HTTP server and routing (framework is `http.Handler` compatible)
 - `context` - Request scoping and cancellation
 - `encoding/json` - WebSocket message serialization
-- `sync` - Concurrency primitives (RWMutex for socket management)
+- `sync` - Concurrency primitives
 
 ## External Service Integrations
 

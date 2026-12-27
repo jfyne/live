@@ -315,6 +315,26 @@ out of the box.
 
 [embedmd]:# (web/src/interop.ts)
 ```ts
+import type { LiveEvent } from "./event.ts";
+
+/**
+ * Plain event payload accepted by HookContext.pushEvent.
+ */
+export interface PushEventPayload {
+    t: string;
+    d?: unknown;
+    i?: number;
+}
+
+/**
+ * Execution context bound to `this` when invoking a hook lifecycle callback.
+ */
+export interface HookContext {
+    readonly el: Element;
+    pushEvent: (e: LiveEvent | PushEventPayload) => void;
+    handleEvent: (event: string, callback: (data: unknown) => void) => () => void;
+}
+
 /**
  * Hooks supplied for interop.
  */
@@ -328,46 +348,46 @@ export interface Hooks {
 export interface Hook {
     /**
      * The element has been added to the DOM and its server
-     * LiveHandler has finished mounting
+     * LiveHandler has finished mounting.
      */
-    mounted?: () => void;
+    mounted?: (this: HookContext) => void;
 
     /**
      * The element is about to be updated in the DOM.
      * Note: any call here must be synchronous as the operation
      * cannot be deferred or cancelled.
      */
-    beforeUpdate?: () => void;
+    beforeUpdate?: (this: HookContext) => void;
 
     /**
-     * The element has been updated in the DOM by the server
+     * The element has been updated in the DOM by the server.
      */
-    updated?: () => void;
+    updated?: (this: HookContext) => void;
 
     /**
      * The element is about to be removed from the DOM.
      * Note: any call here must be synchronous as the operation
      * cannot be deferred or cancelled.
      */
-    beforeDestroy?: () => void;
+    beforeDestroy?: (this: HookContext) => void;
 
     /**
      * The element has been removed from the page, either by
-     * a parent update, or by the parent being removed entirely
+     * a parent update, or by the parent being removed entirely.
      */
-    destroyed?: () => void;
+    destroyed?: (this: HookContext) => void;
 
     /**
      * The element's parent LiveHandler has disconnected from
-     * the server
+     * the server.
      */
-    disconnected?: () => void;
+    disconnected?: (this: HookContext) => void;
 
     /**
      * The element's parent LiveHandler has reconnected to the
-     * server
+     * server.
      */
-    reconnected?: () => void;
+    reconnected?: (this: HookContext) => void;
 }
 
 /**
@@ -377,7 +397,7 @@ export interface Hook {
 export interface DOM {
     /**
      * The fromEl and toEl DOM nodes are passed to the function
-     * just before the DOM patch operations occurs in Live. This
+     * just before the DOM patch operation occurs in Live. This
      * allows external libraries to (re)initialize DOM elements
      * or copy attributes as necessary as Live performs its own
      * patch operations. The update operation cannot be cancelled
@@ -387,11 +407,11 @@ export interface DOM {
 }
 ```
 
-In scope when these functions are called:
+When hook lifecycle callbacks are called, `this` is bound to `HookContext`:
 
-- `el` - attribute referencing the bound DOM node,
-- `pushEvent(event: { t: string, d: any })` - method to push an event from the client to the Live server
-- `handleEvent(event: string, cb: ((payload: any) => void))` - method to handle an event pushed from the server.
+- `this.el` (`Element`) - bound DOM node
+- `this.pushEvent(event: LiveEvent | { t: string; d?: unknown; i?: number })` - method to push an event from the client to the Live server
+- `this.handleEvent(event: string, cb: (payload: unknown) => void): () => void` - method to subscribe to an event pushed from the server; returns an unsubscribe function, and subscriptions registered on a hook are also automatically unsubscribed when the element is destroyed.
 
 See the [chat example](https://github.com/jfyne/live/tree/master/examples/chat) for usage.
 
@@ -418,8 +438,7 @@ Use the `live-hook` attribute to wire the hook with live.
 
 See the [chat example](https://github.com/jfyne/live/tree/master/examples/chat), [chart example](https://github.com/jfyne/live/tree/master/examples/chart), and [error example](https://github.com/jfyne/live/tree/master/examples/error) for usage.
 
-The second method is suited for more complex apps, there is a companion package published on npm. The version
-should be kept in sync with the current go version.
+The second method is suited for more complex apps, there is a companion package published on npm. It is an ESM package with zero runtime dependencies and exports `Live`, `LiveEvent`, `Hooks`, `Hook`, `HookContext`, `DOM`, and `PushEventPayload`. The version should be kept in sync with the current go version. See [web/README.md](web/README.md) for package details.
 
 ```bash
 > npm i @jfyne/live
@@ -428,13 +447,16 @@ should be kept in sync with the current go version.
 This can then be used to initialise the live handler on a page
 
 ```typescript
-import { Live } from '@jfyne/live';
+import { Live } from "@jfyne/live";
 
 const hooks = {};
 const dom = {}; // Optional DOM interop callbacks, e.g. onBeforeElUpdated.
 
 const live = new Live(hooks, dom);
 live.init();
+
+// Tear down listeners, timers, hooks, form snapshots, and the WebSocket:
+live.destroy();
 ```
 
 This allows more control over how hooks are passed to live, and when it should be initialised. It is expected
@@ -479,10 +501,12 @@ All `live-` event bindings apply their own css classes when pushed. For example 
 
 On click, it receives the `live-click-loading` class, and on window keydown it
 receives the `live-window-keydown-loading` class. The css loading classes are maintained
-until an acknowledgement is received on the client for the pushed event.
+until an acknowledgement is received on the client for the pushed event, the WebSocket
+disconnects/closes, or a file upload fails.
 
 The following events receive css loading classes (`<attribute>-loading`):
 
+- `live-patch` - `live-patch-loading`
 - `live-click` - `live-click-loading`
 - `live-contextmenu` - `live-contextmenu-loading`
 - `live-mousedown` - `live-mousedown-loading`
@@ -528,3 +552,28 @@ context in the template.
 
 When a form is submitted files will first be uploaded to a staging area, then the submit event is triggered. Within the event
 handler use the `live.ConsumeUploads` helper function to then move the uploaded files to where you need them.
+
+## Development
+
+For repository conventions and invariants across backend and frontend, see [AGENTS.md](AGENTS.md) and [web/README.md](web/README.md).
+
+### Go backend
+
+```bash
+gofmt -l .
+go vet ./...
+go test -race ./...
+cd examples && go test -race ./...
+```
+
+### Frontend client (`web/`)
+
+Requires Node.js 22+:
+
+```bash
+npm --prefix web run format:check
+npm --prefix web run lint
+npm --prefix web run build
+npm --prefix web test
+go generate web/build.go
+```

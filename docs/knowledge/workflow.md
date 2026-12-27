@@ -5,7 +5,7 @@
 - Write tests alongside implementation
 - Implement feature, add tests as you go, iterate until complete
 - Use Go's standard testing package with race detection (`go test -race ./...`)
-- Use Jest for TypeScript/JavaScript tests
+- Use Node.js `node:test` + `happy-dom` (native TypeScript type-stripping) for TypeScript/JavaScript tests
 
 ## Commit Style
 
@@ -31,7 +31,8 @@ Example: `feat: support configuring the max message size`
 ## Pre-Merge Requirements
 
 - [ ] All Go tests pass with race detection
-- [ ] All TypeScript/Jest tests pass
+- [ ] All TypeScript tests pass (`npm --prefix web test`)
+- [ ] `web/` formatting (`oxfmt --check`) and lint (`oxlint --deny-warnings`) pass
 - [ ] CI passes on all platforms (Linux, Windows)
 - [ ] CI passes on all supported Node versions
 - [ ] No new linting errors

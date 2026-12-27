@@ -1,6 +1,5 @@
-import { Socket } from "./socket";
-import { LiveElement } from "./element";
-import { Hook, Hooks, DOM } from "./interop";
+import { elementHook } from "./element.ts";
+import type { DOM, Hook, HookContext, Hooks, PushEventPayload } from "./interop.ts";
 
 export const EventMounted = "live:mounted";
 export const EventBeforeUpdate = "live:beforeupdate";
@@ -14,35 +13,34 @@ export const ClassConnected = "live-connected";
 export const ClassDisconnected = "live-disconnected";
 export const ClassError = "live-error";
 
+export interface EventSender {
+    send(e: LiveEvent): void;
+}
+
 /**
- * LiveEvent an event that is being passed back and forth
- * between the frontend and server.
+ * LiveEvent is an event passed back and forth between the frontend and server.
  */
 export class LiveEvent {
     public typ: string;
     public id: number;
-    public data: any;
-    private static sequence: number = 1;
+    public data: unknown;
+    private static sequence = 1;
 
-    constructor(typ: string, data: any, id?: number) {
+    constructor(typ: string, data: unknown, id = 0) {
         this.typ = typ;
         this.data = data;
-        if (id !== undefined) {
-            this.id = id;
-        } else {
-            this.id = 0;
-        }
+        this.id = id;
     }
 
     /**
-     * Get an ID for an event.
+     * Get the next monotonically increasing event ID.
      */
     public static GetID(): number {
         return this.sequence++;
     }
 
     /**
-     * Convert the event onto our wire format
+     * Convert the event into its wire format.
      */
     public serialize(): string {
         return JSON.stringify({
@@ -53,52 +51,122 @@ export class LiveEvent {
     }
 
     /**
-     * From an incoming message create a live event.
+     * Parse an incoming wire message into a LiveEvent.
      */
-    public static fromMessage(data: any): LiveEvent {
-        const e = JSON.parse(data);
-        return new LiveEvent(e.t, e.d, e.i);
+    public static fromMessage(raw: string): LiveEvent {
+        const parsed: unknown = JSON.parse(raw);
+        if (
+            typeof parsed !== "object" ||
+            parsed === null ||
+            typeof (parsed as { t?: unknown }).t !== "string"
+        ) {
+            throw new TypeError("invalid live event message");
+        }
+        const { t, d, i } = parsed as { t: string; d?: unknown; i?: number };
+        return new LiveEvent(t, d, i);
     }
 }
 
+interface EventSubscription {
+    callback: (data: unknown) => void;
+}
+
 /**
- * EventDispatch allows the code base to send events
- * to hooked elements. Also handles events coming from
- * the server.
+ * EventDispatch sends lifecycle events to hooked elements and dispatches
+ * events pushed from the server. Subscriptions registered via handleEvent are
+ * automatically removed when their owning element is destroyed.
  */
 export class EventDispatch {
-    private static hooks: Hooks;
-    private static dom?: DOM;
-    private static eventHandlers: { [e: string]: ((d: any) => void)[] };
+    private readonly hooks: Hooks;
+    private readonly dom: DOM | undefined;
+    private readonly sender: EventSender | undefined;
+    private readonly eventHandlers = new Map<string, Set<EventSubscription>>();
+    private readonly elementCleanups = new WeakMap<Element, Array<() => void>>();
+    private readonly mountedHooks = new WeakSet<Element>();
 
-    constructor() {}
-
-    /**
-     * Must be called before usage.
-     */
-    static init(hooks: Hooks, dom?: DOM) {
+    constructor(hooks: Hooks = {}, dom?: DOM, sender?: EventSender) {
         this.hooks = hooks;
         this.dom = dom;
-        this.eventHandlers = {};
+        this.sender = sender;
     }
 
     /**
      * Handle an event pushed from the server.
      */
-    static handleEvent(ev: LiveEvent) {
-        if (!(ev.typ in this.eventHandlers)) {
+    public handleEvent(ev: LiveEvent): void {
+        const handlers = this.eventHandlers.get(ev.typ);
+        if (!handlers) {
             return;
         }
-        this.eventHandlers[ev.typ].map((h) => {
-            h(ev.data);
-        });
+        for (const entry of Array.from(handlers)) {
+            entry.callback(ev.data);
+        }
+    }
+
+    /**
+     * Mount any unmounted [live-hook] elements within root (including root itself).
+     */
+    public mountSubtree(root: ParentNode = document): void {
+        if (
+            root instanceof Element &&
+            root.hasAttribute("live-hook") &&
+            !this.mountedHooks.has(root)
+        ) {
+            this.mountedHooks.add(root);
+            this.mounted(root);
+        }
+        for (const el of root.querySelectorAll("[live-hook]")) {
+            if (!this.mountedHooks.has(el)) {
+                this.mountedHooks.add(el);
+                this.mounted(el);
+            }
+        }
+    }
+
+    /**
+     * Collect hooked elements in a subtree in reverse DOM order (children before
+     * parent), optionally including root itself last.
+     */
+    public collectHookedSubtree(root: Element, includeRoot: boolean): Element[] {
+        const els = Array.from(root.querySelectorAll("[live-hook]")).reverse();
+        if (includeRoot && elementHook(root) !== null) {
+            els.push(root);
+        }
+        return els;
+    }
+
+    public beforeDestroySubtree(root: Element, includeRoot = true): void {
+        for (const el of this.collectHookedSubtree(root, includeRoot)) {
+            this.beforeDestroy(el);
+        }
+    }
+
+    public destroyedSubtree(root: Element, includeRoot = true): void {
+        for (const el of this.collectHookedSubtree(root, includeRoot)) {
+            this.destroyed(el);
+        }
+    }
+
+    /**
+     * Destroy all mounted hooks in the document and clear all event handlers.
+     */
+    public destroyAll(): void {
+        const els = Array.from(document.querySelectorAll("[live-hook]")).reverse();
+        for (const el of els) {
+            this.beforeDestroy(el);
+        }
+        for (const el of els) {
+            this.destroyed(el);
+        }
+        this.eventHandlers.clear();
     }
 
     /**
      * Handle an element being mounted.
      */
-    static mounted(element: Element) {
-        const event = new CustomEvent(EventMounted, {});
+    public mounted(element: Element): void {
+        this.mountedHooks.add(element);
+        const event = new CustomEvent(EventMounted);
         const h = this.getElementHooks(element);
         if (h === null) {
             return;
@@ -109,27 +177,20 @@ export class EventDispatch {
     /**
      * Before an element is updated.
      */
-    static beforeUpdate(fromEl: Element, toEl: Element) {
-        const event = new CustomEvent(EventBeforeUpdate, {});
-
+    public beforeUpdate(fromEl: Element, toEl: Element): void {
+        const event = new CustomEvent(EventBeforeUpdate);
         const h = this.getElementHooks(fromEl);
         if (h !== null) {
             this.callHook(event, fromEl, h.beforeUpdate);
         }
-
-        if (
-            this.dom !== undefined &&
-            this.dom.onBeforeElUpdated !== undefined
-        ) {
-            this.dom.onBeforeElUpdated(fromEl, toEl);
-        }
+        this.dom?.onBeforeElUpdated?.(fromEl, toEl);
     }
 
     /**
-     * After and element has been updated.
+     * After an element has been updated.
      */
-    static updated(element: Element) {
-        const event = new CustomEvent(EventUpdated, {});
+    public updated(element: Element): void {
+        const event = new CustomEvent(EventUpdated);
         const h = this.getElementHooks(element);
         if (h === null) {
             return;
@@ -140,8 +201,8 @@ export class EventDispatch {
     /**
      * Before an element is destroyed.
      */
-    static beforeDestroy(element: Element) {
-        const event = new CustomEvent(EventBeforeDestroy, {});
+    public beforeDestroy(element: Element): void {
+        const event = new CustomEvent(EventBeforeDestroy);
         const h = this.getElementHooks(element);
         if (h === null) {
             return;
@@ -150,29 +211,30 @@ export class EventDispatch {
     }
 
     /**
-     * After an element has been destroyed.
+     * After an element has been destroyed. Always cleans up subscriptions
+     * registered by this element.
      */
-    static destroyed(element: Element) {
-        const event = new CustomEvent(EventDestroyed, {});
+    public destroyed(element: Element): void {
+        const event = new CustomEvent(EventDestroyed);
         const h = this.getElementHooks(element);
-        if (h === null) {
-            return;
+        if (h !== null) {
+            this.callHook(event, element, h.destroyed);
         }
-        this.callHook(event, element, h.destroyed);
+        this.cleanupElement(element);
     }
 
     /**
      * Handle a disconnection event.
      */
-    static disconnected() {
-        const event = new CustomEvent(EventDisconnected, {});
-        document.querySelectorAll(`[live-hook]`).forEach((element: Element) => {
+    public disconnected(): void {
+        const event = new CustomEvent(EventDisconnected);
+        for (const element of document.querySelectorAll("[live-hook]")) {
             const h = this.getElementHooks(element);
             if (h === null) {
-                return;
+                continue;
             }
             this.callHook(event, element, h.disconnected);
-        });
+        }
         document.body.classList.add(ClassDisconnected);
         document.body.classList.remove(ClassConnected);
     }
@@ -180,15 +242,15 @@ export class EventDispatch {
     /**
      * Handle a reconnection event.
      */
-    static reconnected() {
-        const event = new CustomEvent(EventReconnected, {});
-        document.querySelectorAll(`[live-hook]`).forEach((element: Element) => {
+    public reconnected(): void {
+        const event = new CustomEvent(EventReconnected);
+        for (const element of document.querySelectorAll("[live-hook]")) {
             const h = this.getElementHooks(element);
             if (h === null) {
-                return;
+                continue;
             }
             this.callHook(event, element, h.reconnected);
-        });
+        }
         document.body.classList.remove(ClassDisconnected);
         document.body.classList.add(ClassConnected);
     }
@@ -196,42 +258,80 @@ export class EventDispatch {
     /**
      * Handle an error event.
      */
-    static error() {
+    public error(): void {
         document.body.classList.add(ClassError);
     }
 
-    private static getElementHooks(element: Element): Hook | null {
-        const val = LiveElement.hook(element as HTMLElement);
-        if (val === null || !this.hooks || !(val in this.hooks)) {
+    /**
+     * Remove mount tracking and run handleEvent cleanups for an element without
+     * firing beforeDestroy/destroyed lifecycle hooks.
+     */
+    public cleanupElement(el: Element): void {
+        const cleanups = this.elementCleanups.get(el);
+        this.elementCleanups.delete(el);
+        this.mountedHooks.delete(el);
+        if (!cleanups) {
+            return;
+        }
+        for (const cleanup of cleanups) {
+            cleanup();
+        }
+    }
+
+    private getElementHooks(element: Element): Hook | null {
+        const val = elementHook(element);
+        if (val === null || !Object.hasOwn(this.hooks, val)) {
             return null;
         }
         return this.hooks[val];
     }
 
-    private static callHook(
+    private callHook(
         event: CustomEvent,
         el: Element,
-        f: (() => void) | undefined
-    ) {
+        f: ((this: HookContext) => void) | undefined,
+    ): void {
         if (f === undefined) {
             return;
         }
-        const pushEvent = (
-            e: LiveEvent | { t: string; d?: any; i?: number }
-        ) => {
-            if (e instanceof LiveEvent) {
-                Socket.send(e);
+        const pushEvent = (e: LiveEvent | PushEventPayload): void => {
+            if (!this.sender) {
                 return;
             }
-            Socket.send(new LiveEvent(e.t, e.d, e.i));
-        };
-        const handleEvent = (e: string, cb: (d: any) => void) => {
-            if (!(e in this.eventHandlers)) {
-                this.eventHandlers[e] = [];
+            if (e instanceof LiveEvent) {
+                this.sender.send(e);
+                return;
             }
-            this.eventHandlers[e].push(cb);
+            this.sender.send(new LiveEvent(e.t, e.d, e.i));
         };
-        f.bind({ el, pushEvent, handleEvent })();
+        const handleEvent = (e: string, cb: (d: unknown) => void): (() => void) => {
+            let set = this.eventHandlers.get(e);
+            if (!set) {
+                set = new Set();
+                this.eventHandlers.set(e, set);
+            }
+            const entry: EventSubscription = { callback: cb };
+            set.add(entry);
+            const unsubscribe = (): void => {
+                const cur = this.eventHandlers.get(e);
+                if (!cur) {
+                    return;
+                }
+                cur.delete(entry);
+                if (cur.size === 0) {
+                    this.eventHandlers.delete(e);
+                }
+            };
+            let cleanups = this.elementCleanups.get(el);
+            if (!cleanups) {
+                cleanups = [];
+                this.elementCleanups.set(el, cleanups);
+            }
+            cleanups.push(unsubscribe);
+            return unsubscribe;
+        };
+        const ctx: HookContext = { el, pushEvent, handleEvent };
+        f.call(ctx);
         el.dispatchEvent(event);
     }
 }

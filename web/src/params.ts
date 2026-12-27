@@ -1,17 +1,18 @@
-import { Socket } from "./socket";
-import { LiveEvent } from "./event";
+import { LiveEvent } from "./event.ts";
 
 /**
- * A values from the "live-value-" attributes. As
- * well as values from the query string in the URL.
+ * Values from "live-value-*" attributes and the URL query string.
  */
-export interface Params {
-    [key: string]: any;
+export type Params = Record<string, unknown>;
+
+export interface ParamSender {
+    send(e: LiveEvent): void;
+    sendAndTrack(e: LiveEvent, element: HTMLElement): boolean;
 }
 
 /**
- * GetParams gets the current parameters for an event. This includes
- * any from an element passed in and the URL search string.
+ * GetParams gets the current parameters for an event, combining URL query
+ * parameters with any "live-value-*" attributes on the element.
  */
 export function GetParams(element?: HTMLElement): Params {
     const output: Params = {};
@@ -21,28 +22,23 @@ export function GetParams(element?: HTMLElement): Params {
         output[key] = value;
     });
 
-    if (element === undefined) {
+    if (element === undefined || !element.hasAttributes()) {
         return output;
     }
-
-    if (!element.hasAttributes()) {
-        return output;
-    }
-    const attrs = element.attributes;
-    for (let i = 0; i < attrs.length; i++) {
-        if (!attrs[i].name.startsWith("live-value-")) {
+    for (const attr of element.attributes) {
+        if (!attr.name.startsWith("live-value-")) {
             continue;
         }
-        output[attrs[i].name.slice("live-value-".length)] = attrs[i].value;
+        output[attr.name.slice("live-value-".length)] = attr.value;
     }
     return output;
 }
 
 /**
- * GetURLParams get the params from a url path.
+ * GetURLParams extracts query parameters from a URL path.
  */
 export function GetURLParams(path: string): Params {
-    const url = new URL(path, location.origin);
+    const url = new URL(path, window.location.origin);
     const urlParams = new URLSearchParams(url.search);
 
     const output: Params = {};
@@ -54,22 +50,21 @@ export function GetURLParams(path: string): Params {
 }
 
 /**
- * UpdateURLParams update the URL using the push state api, then
- * notify the backend.
+ * UpdateURLParams updates the URL via pushState and notifies the backend.
  */
-export function UpdateURLParams(path: string, element?: HTMLElement) {
+export function UpdateURLParams(
+    path: string,
+    element: HTMLElement | undefined,
+    sender: ParamSender,
+): boolean {
     window.history.pushState({}, "", path);
     if (element === undefined) {
-        Socket.send(new LiveEvent("params", { ...GetURLParams(path) }));
-    } else {
-        const params = GetParams(element);
-        Socket.sendAndTrack(
-            new LiveEvent(
-                "params",
-                { ...params, ...GetURLParams(path) },
-                LiveEvent.GetID()
-            ),
-            element
-        );
+        sender.send(new LiveEvent("params", { ...GetURLParams(path) }));
+        return true;
     }
+    const params = GetParams(element);
+    return sender.sendAndTrack(
+        new LiveEvent("params", { ...params, ...GetURLParams(path) }, LiveEvent.GetID()),
+        element,
+    );
 }

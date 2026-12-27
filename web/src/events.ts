@@ -1,140 +1,52 @@
-import { Socket } from "./socket";
-import { Forms } from "./forms";
-import { UpdateURLParams, GetParams, GetURLParams, Params } from "./params";
-import { EventDispatch, LiveEvent } from "./event";
+import { EventDispatch, LiveEvent } from "./event.ts";
+import { Forms } from "./forms.ts";
+import {
+    GetParams,
+    GetURLParams,
+    UpdateURLParams,
+    type ParamSender,
+    type Params,
+} from "./params.ts";
 
-/**
- * Standard event handler class. Clicks, focus and blur.
- */
-class LiveHandler {
-    protected limiter = new Limiter();
-
-    constructor(protected event: string, protected attribute: string) {}
-
-    public isWired(element: Element): boolean {
-        if (element.hasAttribute(`${this.attribute}-wired`)) {
-            return true;
-        }
-        element.setAttribute(`${this.attribute}-wired`, "");
-        return false;
-    }
-
-    public attach() {
-        document
-            .querySelectorAll(`*[${this.attribute}]`)
-            .forEach((element: Element) => {
-                if (this.isWired(element) == true) {
-                    return;
-                }
-                element.addEventListener(this.event, (e) => {
-                    const fn = this.handler(
-                        element as HTMLFormElement,
-                        GetParams(element as HTMLElement)
-                    );
-                    if (this.limiter.hasDebounce(element)) {
-                        this.limiter.debounce(element, e, fn);
-                    } else {
-                        fn(e);
-                    }
-                });
-                element.addEventListener("ack", (_) => {
-                    element.classList.remove(`${this.attribute}-loading`);
-                });
-            });
-    }
-
-    protected windowAttach() {
-        document
-            .querySelectorAll(`*[${this.attribute}]`)
-            .forEach((element: Element) => {
-                if (this.isWired(element) === true) {
-                    return;
-                }
-                window.addEventListener(this.event, (e) => {
-                    this.handler(
-                        element as HTMLElement,
-                        GetParams(element as HTMLElement)
-                    )(e);
-                });
-                element.addEventListener("ack", (_) => {
-                    element.classList.remove(`${this.attribute}-loading`);
-                });
-            });
-    }
-
-    protected handler(element: HTMLElement, params: Params): EventListener {
-        return (_: Event) => {
-            const t = element?.getAttribute(this.attribute);
-            if (t === null) {
-                return;
-            }
-            element.classList.add(`${this.attribute}-loading`);
-            Socket.sendAndTrack(
-                new LiveEvent(t, params, LiveEvent.GetID()),
-                element
-            );
-        };
-    }
+export interface EventsTransport extends ParamSender {
+    url(protocol: string): string;
 }
 
-/**
- * KeyHandler handle key events.
- */
-export class KeyHandler extends LiveHandler {
-    protected handler(element: HTMLElement, params: Params): EventListener {
-        return (ev: Event) => {
-            const ke = ev as KeyboardEvent;
-            const t = element?.getAttribute(this.attribute);
-            if (t === null) {
-                return;
-            }
-            const filter = element.getAttribute("live-key");
-            if (filter !== null) {
-                if (ke.key !== filter) {
-                    return;
-                }
-            }
-            element.classList.add(`${this.attribute}-loading`);
-            const keyData = {
-                key: ke.key,
-                altKey: ke.altKey,
-                ctrlKey: ke.ctrlKey,
-                shiftKey: ke.shiftKey,
-                metaKey: ke.metaKey,
-            };
-            Socket.sendAndTrack(
-                new LiveEvent(t, { ...params, ...keyData }, LiveEvent.GetID()),
-                element
-            );
-        };
-    }
+interface DebounceEntry {
+    timer?: ReturnType<typeof setTimeout>;
+    pending?: () => void;
+    blurBound?: boolean;
 }
 
 class Limiter {
-    private debounceAttr = "live-debounce";
-    private state = new WeakMap<
-        Element,
-        { timer?: any; pending?: () => void; blurBound?: boolean }
-    >();
+    private readonly debounceAttr = "live-debounce";
+    private readonly state = new WeakMap<Element, Map<string, DebounceEntry>>();
+    private readonly activeTimers = new Set<ReturnType<typeof setTimeout>>();
+    private readonly signal: AbortSignal;
+
+    constructor(signal: AbortSignal) {
+        this.signal = signal;
+    }
 
     public hasDebounce(element: Element): boolean {
         return element.hasAttribute(this.debounceAttr);
     }
 
-    public debounce(element: Element, e: Event, fn: EventListener) {
-        let existing = this.state.get(element);
-        if (existing === undefined) {
-            existing = {};
-            this.state.set(element, existing);
+    public debounce(element: Element, attr: string, e: Event, fn: EventListener): void {
+        let byAttr = this.state.get(element);
+        if (byAttr === undefined) {
+            byAttr = new Map();
+            this.state.set(element, byAttr);
         }
-        const entry = existing;
+        let entry = byAttr.get(attr);
+        if (entry === undefined) {
+            entry = {};
+            byAttr.set(attr, entry);
+        }
         if (entry.timer !== undefined) {
             clearTimeout(entry.timer);
+            this.activeTimers.delete(entry.timer);
             entry.timer = undefined;
-        }
-        if (!this.hasDebounce(element)) {
-            fn(e);
-            return;
         }
         const debounce = element.getAttribute(this.debounceAttr);
         if (debounce === null) {
@@ -147,401 +59,417 @@ class Limiter {
             };
             if (!entry.blurBound) {
                 entry.blurBound = true;
-                element.addEventListener("blur", () => {
-                    const pending = entry.pending;
-                    if (pending !== undefined) {
-                        entry.pending = undefined;
-                        pending();
-                    }
-                });
+                element.addEventListener(
+                    "blur",
+                    () => {
+                        const pending = entry.pending;
+                        if (pending !== undefined) {
+                            entry.pending = undefined;
+                            pending();
+                        }
+                    },
+                    { signal: this.signal },
+                );
             }
             return;
         }
-        const ms = parseInt(debounce, 10);
-        if (isNaN(ms)) {
+        const ms = Number.parseInt(debounce, 10);
+        if (Number.isNaN(ms)) {
             fn(e);
             return;
         }
-        entry.timer = setTimeout(() => {
+        const timer = setTimeout(() => {
+            this.activeTimers.delete(timer);
             entry.timer = undefined;
             fn(e);
         }, ms);
-    }
-}
-
-/**
- * live-click attribute handling.
- */
-class Click extends LiveHandler {
-    constructor() {
-        super("click", "live-click");
-    }
-}
-
-/**
- * live-contextmenu attribute handling.
- */
-class Contextmenu extends LiveHandler {
-    constructor() {
-        super("contextmenu", "live-contextmenu");
-    }
-}
-
-/**
- * live-mousedown attribute handling.
- */
-class Mousedown extends LiveHandler {
-    constructor() {
-        super("mousedown", "live-mousedown");
-    }
-}
-
-/**
- * live-mouseup attribute handling.
- */
-class Mouseup extends LiveHandler {
-    constructor() {
-        super("mouseup", "live-mouseup");
-    }
-}
-
-/**
- * live-focus event handling.
- */
-class Focus extends LiveHandler {
-    constructor() {
-        super("focus", "live-focus");
-    }
-}
-
-/**
- * live-blur event handling.
- */
-class Blur extends LiveHandler {
-    constructor() {
-        super("blur", "live-blur");
-    }
-}
-
-/**
- * live-window-focus event handler.
- */
-class WindowFocus extends LiveHandler {
-    constructor() {
-        super("focus", "live-window-focus");
+        entry.timer = timer;
+        this.activeTimers.add(timer);
     }
 
-    public attach() {
-        this.windowAttach();
-    }
-}
-
-/**
- * live-window-blur event handler.
- */
-class WindowBlur extends LiveHandler {
-    constructor() {
-        super("blur", "live-window-blur");
-    }
-
-    public attach() {
-        this.windowAttach();
-    }
-}
-
-/**
- * live-keydown event handler.
- */
-class Keydown extends KeyHandler {
-    constructor() {
-        super("keydown", "live-keydown");
-    }
-}
-
-/**
- * live-keyup event handler.
- */
-class Keyup extends KeyHandler {
-    constructor() {
-        super("keyup", "live-keyup");
-    }
-}
-
-/**
- * live-window-keydown event handler.
- */
-class WindowKeydown extends KeyHandler {
-    constructor() {
-        super("keydown", "live-window-keydown");
-    }
-
-    public attach() {
-        this.windowAttach();
-    }
-}
-
-/**
- * live-window-keyup event handler.
- */
-class WindowKeyup extends KeyHandler {
-    constructor() {
-        super("keyup", "live-window-keyup");
-    }
-
-    public attach() {
-        this.windowAttach();
-    }
-}
-
-/**
- * live-change form handler.
- */
-class Change {
-    protected attribute = "live-change";
-    protected limiter = new Limiter();
-
-    constructor() {}
-
-    public isWired(element: Element): boolean {
-        if (element.hasAttribute(`${this.attribute}-wired`)) {
-            return true;
+    public clear(): void {
+        for (const timer of this.activeTimers) {
+            clearTimeout(timer);
         }
-        element.setAttribute(`${this.attribute}-wired`, "");
-        return false;
-    }
-    
-    public attach() {
-        let forms: Element[] = [];
-        document
-            .querySelectorAll(`form[${this.attribute}]`)
-            .forEach((element: Element) => {
-                if (!element.hasAttribute(`${this.attribute}-form-wired`)) {
-                    element.setAttribute(`${this.attribute}-form-wired`, "");
-                    element.addEventListener("ack", (_) => {
-                        element.classList.remove(`${this.attribute}-loading`);
-                    });
-                }
-                forms.push(element);
-                element
-                    .querySelectorAll(`input,select,textarea`)
-                    .forEach((childElement: Element) => {
-                        this.addEvent(element, childElement);
-                    });
-            });
-        forms.forEach((element: Element) => {
-            const id = element.getAttribute("id");
-            if (!id) {
-                return;
-            }
-            const escaped = id.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-            document
-                .querySelectorAll(`[form="${escaped}"]`)
-                .forEach((childElement) => {
-                    this.addEvent(element, childElement);
-                });
-        });
-    };
-
-    private addEvent(element: Element, childElement: Element) {
-        if (this.isWired(childElement)) {
-            return;
-        }
-        childElement.addEventListener("input", (e) => {
-            if (this.limiter.hasDebounce(childElement)) {
-                this.limiter.debounce(childElement, e, () => {
-                    this.handler(element as HTMLFormElement);
-                });
-            } else {
-                this.handler(element as HTMLFormElement);
-            }
-        });
-    }
-
-    private handler(element: HTMLFormElement) {
-        const t = element?.getAttribute(this.attribute);
-        if (t === null) {
-            return;
-        }
-        const values: { [key: string]: any } = Forms.serialize(element);
-        element.classList.add(`${this.attribute}-loading`);
-        Socket.sendAndTrack(
-            new LiveEvent(t, values, LiveEvent.GetID()),
-            element
-        );
+        this.activeTimers.clear();
     }
 }
 
 /**
- * live-submit form handler.
- */
-class Submit extends LiveHandler {
-    constructor() {
-        super("submit", "live-submit");
-    }
-
-    protected handler(element: HTMLElement, params: Params): EventListener {
-        return (e: Event) => {
-            if (e.preventDefault) e.preventDefault();
-
-            const hasFiles = Forms.hasFiles(element as HTMLFormElement);
-            if (hasFiles === true) {
-                const request = new XMLHttpRequest();
-                request.open("POST", Socket.url(location.protocol));
-                request.addEventListener('load', () => {
-                    this.sendEvent(element, params);
-                });
-
-                request.send(new FormData(element as HTMLFormElement));
-            } else {
-                this.sendEvent(element, params);
-            }
-            return false;
-        };
-    }
-
-    protected sendEvent(element: HTMLElement, params: Params) {
-        const t = element?.getAttribute(this.attribute);
-        if (t === null) {
-            return;
-        }
-
-        var vals = { ...params };
-
-        const data: { [key: string]: any } = Forms.serialize(
-            element as HTMLFormElement
-        );
-        Object.keys(data).map((k) => {
-            vals[k] = data[k];
-        });
-        element.classList.add(`${this.attribute}-loading`);
-        Socket.sendAndTrack(
-            new LiveEvent(t, vals, LiveEvent.GetID()),
-            element
-        );
-    }
-}
-
-/**
- * live-hook event handler.
- */
-class Hook extends LiveHandler {
-    constructor() {
-        super("", "live-hook");
-    }
-
-    public attach() {
-        document
-            .querySelectorAll(`[${this.attribute}]`)
-            .forEach((element: Element) => {
-                if (this.isWired(element) == true) {
-                    return;
-                }
-                EventDispatch.mounted(element);
-            });
-    }
-}
-
-/**
- * live-patch event handler.
- */
-class Patch extends LiveHandler {
-    constructor() {
-        super("click", "live-patch");
-    }
-
-    protected handler(element: HTMLElement, _: Params): EventListener {
-        return (e: Event) => {
-            if (e.preventDefault) e.preventDefault();
-            const path = element.getAttribute("href");
-            if (path === null) {
-                return;
-            }
-            UpdateURLParams(path, element);
-            return false;
-        };
-    }
-}
-
-/**
- * Handle all events.
+ * Event handler manager using WeakMap-tracked element listeners (zero
+ * `live-*-wired` DOM mutations) and single AbortSignal-backed window listeners.
  */
 export class Events {
-    private static clicks: Click;
-    private static contextmenu: Contextmenu;
-    private static mousedown: Mousedown;
-    private static mouseup: Mouseup;
-    private static focus: Focus;
-    private static blur: Blur;
-    private static windowFocus: WindowFocus;
-    private static windowBlur: WindowBlur;
-    private static keydown: Keydown;
-    private static keyup: Keyup;
-    private static windowKeydown: WindowKeydown;
-    private static windowKeyup: WindowKeyup;
-    private static change: Change;
-    private static submit: Submit;
-    private static hook: Hook;
-    private static patch: Patch;
+    private readonly transport: EventsTransport;
+    private readonly dispatch: EventDispatch;
+    private readonly signal: AbortSignal;
+    private readonly isHydrating: () => boolean;
+    private readonly limiter: Limiter;
+    private readonly wired = new WeakMap<Element, Set<string>>();
+    private readonly pendingAcks = new WeakMap<Element, Set<string>>();
 
-    /**
-     * Initialise all the event wiring.
-     */
-    public static init() {
-        this.clicks = new Click();
-        this.contextmenu = new Contextmenu();
-        this.mousedown = new Mousedown();
-        this.mouseup = new Mouseup();
-        this.focus = new Focus();
-        this.blur = new Blur();
-        this.windowFocus = new WindowFocus();
-        this.windowBlur = new WindowBlur();
-        this.keydown = new Keydown();
-        this.keyup = new Keyup();
-        this.windowKeydown = new WindowKeydown();
-        this.windowKeyup = new WindowKeyup();
-        this.change = new Change();
-        this.submit = new Submit();
-        this.hook = new Hook();
-        this.patch = new Patch();
-
-        this.handleBrowserNav();
+    constructor(
+        transport: EventsTransport,
+        dispatch: EventDispatch,
+        signal: AbortSignal,
+        isHydrating: () => boolean = () => false,
+    ) {
+        this.transport = transport;
+        this.dispatch = dispatch;
+        this.signal = signal;
+        this.isHydrating = isHydrating;
+        this.limiter = new Limiter(signal);
     }
 
     /**
-     * Re-attach all events when we have re-rendered.
+     * Attach window listeners and wire all existing live elements.
      */
-    public static rewire() {
-        this.clicks.attach();
-        this.contextmenu.attach();
-        this.mousedown.attach();
-        this.mouseup.attach();
-        this.focus.attach();
-        this.blur.attach();
-        this.windowFocus.attach();
-        this.windowBlur.attach();
-        this.keydown.attach();
-        this.keyup.attach();
-        this.windowKeyup.attach();
-        this.windowKeydown.attach();
-        this.change.attach();
-        this.submit.attach();
-        this.hook.attach();
-        this.patch.attach();
-    }
+    public init(): void {
+        const opts = { signal: this.signal };
 
-    /**
-     * Watch the browser popstate so that we can send a params
-     * change event to the server.
-     */
-    private static handleBrowserNav() {
-        window.onpopstate = function (_: any) {
-            Socket.send(
-                new LiveEvent(
-                    "params",
-                    GetURLParams(document.location.search),
-                    LiveEvent.GetID()
-                )
+        for (const [eventName, attr] of [
+            ["focus", "live-window-focus"],
+            ["blur", "live-window-blur"],
+        ] as const) {
+            window.addEventListener(
+                eventName,
+                () => {
+                    for (const el of document.querySelectorAll<HTMLElement>(`[${attr}]`)) {
+                        this.sendElementEvent(el, attr, GetParams(el));
+                    }
+                },
+                opts,
             );
+        }
+
+        for (const [eventName, attr] of [
+            ["keydown", "live-window-keydown"],
+            ["keyup", "live-window-keyup"],
+        ] as const) {
+            window.addEventListener(
+                eventName,
+                (e) => {
+                    for (const el of document.querySelectorAll<HTMLElement>(`[${attr}]`)) {
+                        this.sendKeyEvent(el, attr, e as KeyboardEvent);
+                    }
+                },
+                opts,
+            );
+        }
+
+        window.addEventListener(
+            "popstate",
+            () => {
+                this.transport.send(
+                    new LiveEvent(
+                        "params",
+                        GetURLParams(document.location.search),
+                        LiveEvent.GetID(),
+                    ),
+                );
+            },
+            opts,
+        );
+
+        this.wireElements();
+    }
+
+    /**
+     * Wire any newly added live-* elements without mounting hooks.
+     * Order matters: live-click before live-patch, and wireElements before
+     * hook mounted() callbacks so live-submit reads form values before hooks
+     * clear inputs (as in examples/chat).
+     */
+    public wireElements(): void {
+        const opts = { signal: this.signal };
+
+        for (const [eventName, attr] of [
+            ["click", "live-click"],
+            ["contextmenu", "live-contextmenu"],
+            ["mousedown", "live-mousedown"],
+            ["mouseup", "live-mouseup"],
+        ] as const) {
+            for (const el of document.querySelectorAll<HTMLElement>(`[${attr}]`)) {
+                if (this.markWired(el, attr)) {
+                    continue;
+                }
+                el.addEventListener(
+                    eventName,
+                    (e) => {
+                        this.dispatchElementEvent(el, attr, e);
+                    },
+                    opts,
+                );
+            }
+        }
+
+        for (const [eventName, attr] of [
+            ["focus", "live-focus"],
+            ["blur", "live-blur"],
+        ] as const) {
+            for (const el of document.querySelectorAll<HTMLElement>(`[${attr}]`)) {
+                if (this.markWired(el, attr)) {
+                    continue;
+                }
+                el.addEventListener(
+                    eventName,
+                    (e) => {
+                        if (this.isHydrating()) {
+                            return;
+                        }
+                        this.dispatchElementEvent(el, attr, e);
+                    },
+                    opts,
+                );
+            }
+        }
+
+        for (const [eventName, attr] of [
+            ["keydown", "live-keydown"],
+            ["keyup", "live-keyup"],
+        ] as const) {
+            for (const el of document.querySelectorAll<HTMLElement>(`[${attr}]`)) {
+                if (this.markWired(el, attr)) {
+                    continue;
+                }
+                el.addEventListener(
+                    eventName,
+                    (e) => {
+                        this.dispatchKeyEvent(el, attr, e as KeyboardEvent);
+                    },
+                    opts,
+                );
+            }
+        }
+
+        for (const form of document.querySelectorAll<HTMLFormElement>("form[live-change]")) {
+            for (const control of Array.from(form.elements)) {
+                if (
+                    !(
+                        control instanceof HTMLInputElement ||
+                        control instanceof HTMLTextAreaElement ||
+                        control instanceof HTMLSelectElement
+                    ) ||
+                    this.markWired(control, "live-change")
+                ) {
+                    continue;
+                }
+                control.addEventListener(
+                    "input",
+                    (e) => {
+                        const owner = control.form;
+                        if (owner !== null && owner.hasAttribute("live-change")) {
+                            this.dispatchChange(owner, control, e);
+                        }
+                    },
+                    opts,
+                );
+            }
+        }
+
+        for (const form of document.querySelectorAll<HTMLFormElement>("form[live-submit]")) {
+            if (this.markWired(form, "live-submit")) {
+                continue;
+            }
+            form.addEventListener(
+                "submit",
+                (e) => {
+                    e.preventDefault();
+                    const params = GetParams(form);
+                    if (Forms.hasFiles(form)) {
+                        form.classList.add("live-submit-loading");
+                        void fetch(this.transport.url(window.location.protocol), {
+                            method: "POST",
+                            body: new FormData(form),
+                            signal: this.signal,
+                        })
+                            .then((res) => {
+                                if (!res.ok) {
+                                    form.classList.remove("live-submit-loading");
+                                    console.error("file upload failed", res.status, res.statusText);
+                                    return;
+                                }
+                                this.sendSubmit(form, params);
+                            })
+                            .catch((err) => {
+                                form.classList.remove("live-submit-loading");
+                                if (this.signal.aborted) {
+                                    return;
+                                }
+                                console.error("file upload failed", err);
+                            });
+                    } else {
+                        this.sendSubmit(form, params);
+                    }
+                },
+                opts,
+            );
+        }
+
+        for (const el of document.querySelectorAll<HTMLElement>("[live-patch]")) {
+            if (this.markWired(el, "live-patch")) {
+                continue;
+            }
+            el.addEventListener(
+                "click",
+                (e) => {
+                    e.preventDefault();
+                    const fire: EventListener = () => {
+                        const path = el.getAttribute("href");
+                        if (path === null) {
+                            return;
+                        }
+                        this.trackLoading(el, "live-patch");
+                        if (!UpdateURLParams(path, el, this.transport)) {
+                            el.dispatchEvent(new Event("ack"));
+                        }
+                    };
+                    if (this.limiter.hasDebounce(el)) {
+                        this.limiter.debounce(el, "live-patch", e, fire);
+                    } else {
+                        fire(e);
+                    }
+                },
+                opts,
+            );
+        }
+    }
+
+    /**
+     * Wire any newly inserted live elements and mount [live-hook] elements.
+     */
+    public rewire(): void {
+        this.wireElements();
+        this.dispatch.mountSubtree(document);
+    }
+
+    /**
+     * Cancel pending debounce timers. Listeners are cleaned up via AbortSignal.
+     */
+    public destroy(): void {
+        this.limiter.clear();
+    }
+
+    private markWired(el: Element, key: string): boolean {
+        let keys = this.wired.get(el);
+        if (keys === undefined) {
+            keys = new Set();
+            this.wired.set(el, keys);
+        }
+        if (keys.has(key)) {
+            return true;
+        }
+        keys.add(key);
+        return false;
+    }
+
+    private trackLoading(el: HTMLElement, attr: string): void {
+        const cls = `${attr}-loading`;
+        el.classList.add(cls);
+        let attrs = this.pendingAcks.get(el);
+        if (!attrs) {
+            attrs = new Set();
+            this.pendingAcks.set(el, attrs);
+        }
+        if (attrs.has(attr)) {
+            return;
+        }
+        attrs.add(attr);
+        el.addEventListener(
+            "ack",
+            () => {
+                el.classList.remove(cls);
+                this.pendingAcks.get(el)?.delete(attr);
+            },
+            { once: true, signal: this.signal },
+        );
+    }
+
+    private sendTracked(el: HTMLElement, attr: string, ev: LiveEvent): void {
+        this.trackLoading(el, attr);
+        if (!this.transport.sendAndTrack(ev, el)) {
+            el.dispatchEvent(new Event("ack"));
+        }
+    }
+
+    private sendElementEvent(el: HTMLElement, attr: string, params: Params): void {
+        const t = el.getAttribute(attr);
+        if (t === null) {
+            return;
+        }
+        this.sendTracked(el, attr, new LiveEvent(t, params, LiveEvent.GetID()));
+    }
+
+    private dispatchElementEvent(el: HTMLElement, attr: string, e: Event): void {
+        const fire: EventListener = () => {
+            this.sendElementEvent(el, attr, GetParams(el));
         };
+        if (this.limiter.hasDebounce(el)) {
+            this.limiter.debounce(el, attr, e, fire);
+        } else {
+            fire(e);
+        }
+    }
+
+    private sendKeyEvent(el: HTMLElement, attr: string, ke: KeyboardEvent): void {
+        const t = el.getAttribute(attr);
+        if (t === null) {
+            return;
+        }
+        const filter = el.getAttribute("live-key");
+        if (filter !== null && ke.key !== filter) {
+            return;
+        }
+        const params = GetParams(el);
+        const keyData = {
+            key: ke.key,
+            altKey: ke.altKey,
+            ctrlKey: ke.ctrlKey,
+            shiftKey: ke.shiftKey,
+            metaKey: ke.metaKey,
+        };
+        this.sendTracked(el, attr, new LiveEvent(t, { ...params, ...keyData }, LiveEvent.GetID()));
+    }
+
+    private dispatchKeyEvent(el: HTMLElement, attr: string, ke: KeyboardEvent): void {
+        const fire: EventListener = () => {
+            this.sendKeyEvent(el, attr, ke);
+        };
+        if (this.limiter.hasDebounce(el)) {
+            this.limiter.debounce(el, attr, ke, fire);
+        } else {
+            fire(ke);
+        }
+    }
+
+    private dispatchChange(form: HTMLFormElement, target: Element, e: Event): void {
+        if (this.limiter.hasDebounce(target)) {
+            this.limiter.debounce(target, "live-change", e, () => {
+                this.sendChange(form);
+            });
+        } else {
+            this.sendChange(form);
+        }
+    }
+
+    private sendChange(form: HTMLFormElement): void {
+        const t = form.getAttribute("live-change");
+        if (t === null) {
+            return;
+        }
+        const values = Forms.serialize(form);
+        this.sendTracked(form, "live-change", new LiveEvent(t, values, LiveEvent.GetID()));
+    }
+
+    private sendSubmit(form: HTMLFormElement, params: Params): void {
+        const t = form.getAttribute("live-submit");
+        if (t === null) {
+            return;
+        }
+        const vals: Params = {
+            ...params,
+            ...Forms.serialize(form),
+        };
+        this.sendTracked(form, "live-submit", new LiveEvent(t, vals, LiveEvent.GetID()));
     }
 }

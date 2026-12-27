@@ -32,6 +32,7 @@ jobs:
             go.sum
             examples/go.sum
       - name: Check formatting
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           unformatted=$(gofmt -l .)

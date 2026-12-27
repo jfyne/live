@@ -775,6 +775,9 @@ func (s *Socket) do(ctx context.Context, fn func(context.Context)) error {
 	}
 }
 
+// Self sends an event to this socket itself. Will be handled in the
+// handlers HandleSelf function.
+//
 // When called from inside any socket's actor goroutine (for example inside an
 // event, params, or self handler), the event is queued asynchronously so
 // neither same-socket nor cross-socket calls can deadlock. If the target

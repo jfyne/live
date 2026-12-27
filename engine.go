@@ -467,11 +467,7 @@ func (e *Engine) handleSelf(ctx context.Context, t string, sock *Socket, msg Eve
 		}
 	}
 
-	if rawSelfDataMatches(msg.SelfData, msg.rawSelfData) {
-		ctx = contextWithRawSelfData(ctx, msg.rawSelfData)
-	} else {
-		ctx = WithoutRawSelfData(ctx)
-	}
+	ctx = contextWithRawSelfData(ctx, msg.rawSelfData)
 	var data any
 	if fb != nil {
 		data, err = fb(ctx, sock, t, msg.SelfData)

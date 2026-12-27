@@ -784,11 +784,20 @@ func TestPageReviewRegressions(t *testing.T) {
 
 	t.Run("WithUnmount runs on graceful shutdown when engine ctx cancels", func(t *testing.T) {
 		rootCtx, rootCancel := context.WithCancel(context.Background())
+		defer rootCancel()
+		mounted := make(chan struct{})
+		var mountOnce sync.Once
 		var unmounted atomic.Bool
 		h := live.NewHandler(
 			WithRoot(func(_ context.Context, _ *live.Socket) (AnyComponent, error) {
 				return New[string]("root",
 					WithState("ok"),
+					WithMount(func(_ context.Context, c *Context[string]) (string, error) {
+						if c.Connected() {
+							mountOnce.Do(func() { close(mounted) })
+						}
+						return "ok", nil
+					}),
 					WithUnmount(func(*Context[string]) error {
 						unmounted.Store(true)
 						return nil
@@ -812,6 +821,11 @@ func TestPageReviewRegressions(t *testing.T) {
 				}
 			}
 		}()
+		select {
+		case <-mounted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for websocket page mount")
+		}
 		rootCancel()
 		waitFor(t, "WithUnmount on graceful shutdown", unmounted.Load)
 	})

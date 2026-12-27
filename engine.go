@@ -757,7 +757,9 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 	// closeStatus is the code for closing once the socket has stopped. The
 	// actor runs on wsCtx, so a done request context (server shutdown, request
 	// deadline) also stops it: close with StatusServiceRestart then, so the
-	// client reconnects, unless the socket was closed with a code of its own.
+	// client reconnects. A code the socket set itself (overflow, panic,
+	// DisconnectSocket) is kept on this path, though a branch that sees the
+	// done context first sends StatusServiceRestart; all of them reconnect.
 	closeStatus := func() websocket.StatusCode {
 		if ctx.Err() != nil && sock.actorCloseStatus.Load() == 0 {
 			return websocket.StatusServiceRestart
@@ -931,7 +933,9 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 				renderErr = sock.renderDirect(actorCtx)
 			})
 			if doErr != nil {
-				if !errors.Is(doErr, context.Canceled) {
+				// The actor only fails when its context is done: the
+				// request context ending is a shutdown, not an error.
+				if !errors.Is(doErr, context.Canceled) && !errors.Is(doErr, context.DeadlineExceeded) {
 					sendInternalErr(fmt.Errorf("socket handle error: %w", doErr))
 				}
 				return
@@ -1062,6 +1066,12 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 			return drainOnDisconnect(readErr)
 		case err := <-internalErrors:
 			if err != nil {
+				// A done request context (shutdown, deadline) makes calls
+				// fail: that is a restart for the client, not an error.
+				if ctx.Err() != nil {
+					c.Close(closeStatus(), "")
+					return nil
+				}
 				if errors.Is(err, ErrNoSocket) {
 					c.Close(closeStatus(), "")
 					return nil

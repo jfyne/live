@@ -230,6 +230,64 @@ test("code 1001 marks the page disconnected without redialing; 1012 redials", (t
     abort.abort();
 });
 
+test("code 1001 before open, after a failed redial, and before online", (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    t.mock.method(console, "warn", () => {});
+
+    let disconnected = 0;
+    const abort = new AbortController();
+    const socket = new Socket(
+        { onDisconnected: () => disconnected++ },
+        { signal: abort.signal, baseDelayMs: 1000, jitter: () => 1 },
+    );
+
+    // Refused before it ever opened: still shown as disconnected, no redial.
+    socket.dial();
+    const before = FakeWebSocket.instances.length;
+    FakeWebSocket.last.emit("close", { code: 1001, reason: "" });
+    assert.equal(disconnected, 1);
+    t.mock.timers.tick(10_000);
+    assert.equal(FakeWebSocket.instances.length, before);
+
+    // Coming back online after 1001 does not dial: nothing is pending.
+    window.dispatchEvent(new Event("online"));
+    assert.equal(FakeWebSocket.instances.length, before);
+    socket.close();
+
+    // 1006, then the redial is refused with 1001 before opening: one notification.
+    const second = new Socket(
+        { onDisconnected: () => disconnected++ },
+        { signal: abort.signal, baseDelayMs: 1000, jitter: () => 1 },
+    );
+    disconnected = 0;
+    second.dial();
+    FakeWebSocket.last.emit("open", {});
+    FakeWebSocket.last.emit("close", { code: 1006, reason: "" });
+    t.mock.timers.tick(1000);
+    const redials = FakeWebSocket.instances.length;
+    FakeWebSocket.last.emit("close", { code: 1001, reason: "" });
+    assert.equal(disconnected, 1);
+    t.mock.timers.tick(10_000);
+    assert.equal(FakeWebSocket.instances.length, redials);
+
+    second.close();
+    abort.abort();
+});
+
+test("code 1001 flushes in-flight tracked events", (t) => {
+    t.mock.method(console, "warn", () => {});
+    const socket = new Socket({});
+    socket.dial();
+    FakeWebSocket.last.emit("open", {});
+    const btn = document.createElement("button");
+    let acks = 0;
+    btn.addEventListener("ack", () => acks++);
+    socket.sendAndTrack(new LiveEvent("click", {}, 11), btn);
+    FakeWebSocket.last.emit("close", { code: 1001, reason: "" });
+    assert.equal(acks, 1);
+    socket.close();
+});
+
 test("stale socket events are ignored and close flushes in-flight tracked events", (t) => {
     t.mock.method(console, "warn", () => {});
     let disconnected = 0;

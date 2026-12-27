@@ -4,7 +4,7 @@ go 1.25.0
 
 require (
 	github.com/coder/websocket v1.8.14
-	github.com/jfyne/live v0.15.5
+	github.com/jfyne/live v0.0.0
 	github.com/maragudk/gomponents v0.22.0
 	gocloud.dev v0.41.0
 )

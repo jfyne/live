@@ -9,6 +9,7 @@ class FakeWebSocket {
     static sent: string[] = [];
     static instances: FakeWebSocket[] = [];
     static last: FakeWebSocket;
+    public closed: Array<{ code?: number; reason?: string }> = [];
     private listeners = new Map<string, Array<(ev: unknown) => void>>();
 
     constructor(url: string) {
@@ -27,7 +28,9 @@ class FakeWebSocket {
         FakeWebSocket.sent.push(data);
     }
 
-    close(): void {}
+    close(code?: number, reason?: string): void {
+        this.closed.push({ code, reason });
+    }
 
     emit(typ: string, ev: unknown): void {
         for (const fn of this.listeners.get(typ) ?? []) {
@@ -289,4 +292,103 @@ test("warns instead of sending when socket is not ready", (t) => {
     socket.sendAndTrack(new LiveEvent("click", {}, 1), document.createElement("button"));
     assert.equal(FakeWebSocket.sent.length, 0);
     assert.equal(warnSpy.mock.calls.length, 2);
+});
+
+function pageTransitionEvent(typ: "pagehide" | "pageshow", persisted: boolean): Event {
+    const ev = new Event(typ);
+    Object.defineProperty(ev, "persisted", { value: persisted });
+    return ev;
+}
+
+test("pagehide cleanly closes socket and pageshow reconnects including BFCache restore", (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    t.mock.method(console, "warn", () => {});
+
+    let disconnected = 0;
+    const abort = new AbortController();
+    const socket = new Socket(
+        { onDisconnected: () => disconnected++ },
+        {
+            signal: abort.signal,
+            baseDelayMs: 1000,
+            maxDelayMs: 4000,
+            jitter: () => 1,
+        },
+    );
+
+    // pageshow before initial dial() is a no-op.
+    window.dispatchEvent(pageTransitionEvent("pageshow", false));
+    window.dispatchEvent(pageTransitionEvent("pageshow", true));
+    assert.equal(FakeWebSocket.instances.length, 0);
+
+    socket.dial();
+    const first = FakeWebSocket.last;
+    first.emit("open", {});
+
+    // Initial pageshow (persisted=false) on an active socket does not double-dial.
+    window.dispatchEvent(pageTransitionEvent("pageshow", false));
+    assert.equal(FakeWebSocket.instances.length, 1);
+
+    // Track an in-flight event to verify pagehide flushes ack.
+    const btn = document.createElement("button");
+    let acks = 0;
+    btn.addEventListener("ack", () => acks++);
+    socket.sendAndTrack(new LiveEvent("click", {}, 1), btn);
+
+    // pagehide closes with 1000/"pagehide", flushes acks, skips onDisconnected, and blocks dial/online.
+    window.dispatchEvent(pageTransitionEvent("pagehide", true));
+    assert.deepEqual(first.closed, [{ code: 1000, reason: "pagehide" }]);
+    assert.equal(acks, 1);
+    first.emit("close", { code: 1000, reason: "pagehide" });
+    assert.equal(disconnected, 0);
+
+    socket.dial();
+    window.dispatchEvent(new Event("online"));
+    assert.equal(FakeWebSocket.instances.length, 1);
+
+    // pageshow after pagehide (persisted=true) reconnects immediately.
+    window.dispatchEvent(pageTransitionEvent("pageshow", true));
+    assert.equal(FakeWebSocket.instances.length, 2);
+    const second = FakeWebSocket.last;
+    second.emit("open", {});
+
+    // Pending reconnect timer is cancelled on pagehide, and pageshow (persisted=false) resets backoff.
+    second.emit("close", { code: 1006, reason: "lost" });
+    assert.equal(disconnected, 1);
+    window.dispatchEvent(pageTransitionEvent("pagehide", false));
+    t.mock.timers.tick(10_000);
+    window.dispatchEvent(new Event("online"));
+    assert.equal(FakeWebSocket.instances.length, 2);
+
+    window.dispatchEvent(pageTransitionEvent("pageshow", false));
+    assert.equal(FakeWebSocket.instances.length, 3);
+    const third = FakeWebSocket.last;
+    third.emit("open", {});
+
+    // After resetting attempt to 0, closing uses baseDelayMs (1000ms), not backed-off delay.
+    third.emit("close", { code: 1006, reason: "after-restore" });
+    t.mock.timers.tick(999);
+    assert.equal(FakeWebSocket.instances.length, 3);
+    t.mock.timers.tick(1);
+    assert.equal(FakeWebSocket.instances.length, 4);
+    const fourth = FakeWebSocket.last;
+    fourth.emit("open", {});
+
+    // pageshow with persisted=true recovers even if the browser closed with 1001 before restore.
+    fourth.emit("close", { code: 1001, reason: "going away" });
+    t.mock.timers.tick(10_000);
+    assert.equal(FakeWebSocket.instances.length, 4);
+    window.dispatchEvent(pageTransitionEvent("pageshow", true));
+    assert.equal(FakeWebSocket.instances.length, 5);
+    const fifth = FakeWebSocket.last;
+    fifth.emit("open", {});
+
+    // After socket.close() + abort, pagehide and pageshow are no-ops.
+    socket.close();
+    abort.abort();
+    window.dispatchEvent(pageTransitionEvent("pagehide", true));
+    window.dispatchEvent(pageTransitionEvent("pageshow", true));
+    assert.equal(FakeWebSocket.instances.length, 5);
+    assert.equal(fifth.closed.length, 1);
+    assert.deepEqual(fifth.closed[0], { code: 1000, reason: "destroyed" });
 });

@@ -24,8 +24,9 @@ export interface SocketOptions {
 
 /**
  * Instance-scoped WebSocket connection manager with exponential backoff +
- * jitter, stale-socket event guards, in-flight loading cleanup, and immediate
- * retry on browser `online` events.
+ * jitter, stale-socket event guards, in-flight loading cleanup, immediate
+ * retry on browser `online` events, clean close on `pagehide`, and reconnect
+ * on `pageshow` (including BFCache restore).
  */
 export class Socket {
     private id: string | undefined;
@@ -34,6 +35,8 @@ export class Socket {
     private conn: WebSocket | null = null;
     private ready = false;
     private closed = false;
+    private hasDialed = false;
+    private pageHidden = false;
     private disconnectNotified = false;
     private reconnectAttempt = 0;
     private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
@@ -55,9 +58,60 @@ export class Socket {
         window.addEventListener(
             "online",
             () => {
-                if (!this.closed && !this.ready && this.reconnectTimer !== undefined) {
+                if (
+                    !this.closed &&
+                    !this.pageHidden &&
+                    !this.ready &&
+                    this.reconnectTimer !== undefined
+                ) {
                     clearTimeout(this.reconnectTimer);
                     this.reconnectTimer = undefined;
+                    this.reconnectAttempt = 0;
+                    this.dial();
+                }
+            },
+            { signal: options.signal },
+        );
+
+        window.addEventListener(
+            "pagehide",
+            () => {
+                if (this.closed) {
+                    return;
+                }
+                this.pageHidden = true;
+                clearTimeout(this.reconnectTimer);
+                this.reconnectTimer = undefined;
+                clearTimeout(this.stableTimer);
+                this.stableTimer = undefined;
+                this.ready = false;
+                this.disconnectNotified = false;
+                this.flushTrackedEvents();
+                if (this.conn !== null) {
+                    const conn = this.conn;
+                    this.conn = null;
+                    try {
+                        conn.close(1000, "pagehide");
+                    } catch {
+                        // Ignore close errors on already-closed sockets.
+                    }
+                }
+            },
+            { signal: options.signal },
+        );
+
+        window.addEventListener(
+            "pageshow",
+            (ev: PageTransitionEvent) => {
+                if (this.closed) {
+                    return;
+                }
+                const wasHidden = this.pageHidden;
+                this.pageHidden = false;
+                if (!this.hasDialed) {
+                    return;
+                }
+                if (wasHidden || (ev.persisted && !this.ready)) {
                     this.reconnectAttempt = 0;
                     this.dial();
                 }
@@ -107,9 +161,10 @@ export class Socket {
     }
 
     public dial(): void {
-        if (this.closed) {
+        if (this.closed || this.pageHidden) {
             return;
         }
+        this.hasDialed = true;
         clearTimeout(this.reconnectTimer);
         this.reconnectTimer = undefined;
         clearTimeout(this.stableTimer);

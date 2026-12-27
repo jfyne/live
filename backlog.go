@@ -83,6 +83,14 @@ func (b *backlog) refill(buffer chan<- Event) {
 	b.events = nil
 }
 
+func (b *backlog) stats() (count, bytes int) {
+	b.mu.Lock()
+	count = len(b.events)
+	bytes = b.size
+	b.mu.Unlock()
+	return count, bytes
+}
+
 func eventSize(e Event) int {
 	return len(e.Data) + eventOverhead
 }

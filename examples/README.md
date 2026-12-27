@@ -49,6 +49,7 @@ Standard examples reuse [`examples.go`](./examples.go) and [`root.html`](./root.
 | [cluster](./cluster) | `go run ./cluster` | `http://localhost:8080` (`/one`, `/two`, `/three`) | `live.PubSub` across 3 `chat` nodes via `gocloud.dev/pubsub` (`mem://broadcast`) |
 | [components](./components) | Library (run via [`clocks`](./clocks)) | — | Reusable typed `page.Component[S]` implementations with `gomponents` and pre-parsed `html/template` |
 | [error](./error) | `go run ./error` | `http://localhost:8080` | Event `"err"` hook handling and `live.WithViewError` |
+| [observer](./observer) | `go run ./observer` | `http://localhost:8080` (`/`, `/playground`) | Drop-in [`observer`](../observer) dashboard inspecting live sockets, actor mailboxes, SVG sparklines, goroutine stacks, `slog` logs, and HTTP traffic |
 | [pagination](./pagination) | `go run ./pagination` | `http://localhost:8080` | `live.NewView`, `v.HandleParams`, client `live-patch`, server `s.PatchURL` |
 | [prefill](./prefill) | `go run ./prefill` | `http://localhost:8080` | `live.NewView`, pre-populated form, `live-change`, `live-submit`, rune-count validation |
 | [todo](./todo) | `go run ./todo` | `http://localhost:8080` | `live.NewView`, form validation, `live-debounce="blur"`, checkboxes, `live-value-id` toggle |

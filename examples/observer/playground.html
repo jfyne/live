@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Observer Playground</title>
+    <style>
+        :root {
+            color-scheme: dark;
+            --bg: #0b1120;
+            --panel: #111827;
+            --border: #1e293b;
+            --text: #e2e8f0;
+            --muted: #94a3b8;
+            --accent: #38bdf8;
+            --green: #34d399;
+            --red: #f87171;
+        }
+        * { box-sizing: border-box; }
+        body {
+            margin: 0;
+            font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+            background: var(--bg);
+            color: var(--text);
+            font-size: 14px;
+            line-height: 1.5;
+        }
+        a { color: var(--accent); text-decoration: none; }
+        .wrap { max-width: 900px; margin: 0 auto; padding: 20px; }
+        header {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            padding-bottom: 14px;
+            border-bottom: 1px solid var(--border);
+            margin-bottom: 18px;
+        }
+        h1 { margin: 0; font-size: 20px; }
+        .dot {
+            display: inline-block;
+            width: 10px;
+            height: 10px;
+            border-radius: 999px;
+            background: var(--red);
+            margin-right: 8px;
+        }
+        body.live-connected .dot { background: var(--green); }
+        .stats {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+            gap: 10px;
+            margin-bottom: 16px;
+        }
+        .card {
+            background: var(--panel);
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            padding: 14px;
+        }
+        .label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+        .val { font-size: 26px; font-weight: 600; margin-top: 2px; }
+        .grid {
+            display: grid;
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 10px;
+        }
+        @media (max-width: 600px) { .grid { grid-template-columns: 1fr; } }
+        button, .btn {
+            background: var(--panel);
+            color: var(--text);
+            border: 1px solid #334155;
+            border-radius: 8px;
+            padding: 10px 14px;
+            font-size: 13px;
+            font-weight: 500;
+            cursor: pointer;
+            text-align: left;
+        }
+        button:hover, .btn:hover { background: #1e293b; border-color: #475569; }
+        button small { display: block; color: var(--muted); font-weight: 400; margin-top: 2px; }
+        .note {
+            margin-top: 14px;
+            color: var(--muted);
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            font-size: 12.5px;
+        }
+    </style>
+</head>
+<body>
+<div class="wrap">
+    <header>
+        <h1><span class="dot"></span>Observer Playground</h1>
+        <a class="btn" href="/" target="_blank">Open Observer ↗</a>
+    </header>
+
+    <div class="stats">
+        <div class="card"><div class="label">Counter</div><div class="val">{{.State.Count}}</div></div>
+        <div class="card"><div class="label">Broadcast Pings</div><div class="val">{{.State.Pings}}</div></div>
+        <div class="card"><div class="label">Temp Workers</div><div class="val">{{.State.ActiveWorkers}}</div></div>
+        <div class="card"><div class="label">Retained Heap</div><div class="val">{{.State.RetainedMB}} MiB</div></div>
+    </div>
+
+    <div class="grid">
+        <button type="button" live-click="inc">Counter +1<small>Updates this socket</small></button>
+        <button type="button" live-click="dec">Counter -1<small>Updates this socket</small></button>
+        <button type="button" live-click="ping">Broadcast Ping<small>Syncs across playground tabs</small></button>
+        <button type="button" live-click="burst">Burst 25 Events<small>Queues 25 Self events</small></button>
+        <button type="button" live-click="slow">Slow Handler (1.5s)<small>Shows actor busy state in Observer</small></button>
+        <button type="button" live-click="alloc">Allocate 16 MiB<small>Capped at 64 MiB</small></button>
+        <button type="button" live-click="release">Release Memory<small>Run Trigger GC in Observer next</small></button>
+        <button type="button" live-click="workers">Spawn 25 Workers<small>Exit automatically after 5s</small></button>
+        <button type="button" live-click="logs">Emit Structured Logs<small>Debug, Info, Warn, Error via slog</small></button>
+        <button type="button" live-click="traffic">Generate HTTP Traffic<small>12 requests (2xx and 5xx)</small></button>
+    </div>
+
+    <p class="note">{{.State.LastAction}}</p>
+</div>
+<script type="text/javascript" src="/live.js"></script>
+</body>
+</html>

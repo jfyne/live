@@ -32,6 +32,7 @@ Discord server is [here](https://discord.gg/TuMNaXJMUG).
 - [Clock](https://github.com/jfyne/live/tree/master/examples/clock)
 - [Cluster](https://github.com/jfyne/live/tree/master/examples/cluster)
 - [Error](https://github.com/jfyne/live/tree/master/examples/error)
+- [Observer](https://github.com/jfyne/live/tree/master/examples/observer)
 - [Pagination](https://github.com/jfyne/live/tree/master/examples/pagination)
 - [Prefill](https://github.com/jfyne/live/tree/master/examples/prefill)
 - [Todo](https://github.com/jfyne/live/tree/master/examples/todo)
@@ -552,6 +553,46 @@ context in the template.
 
 When a form is submitted files will first be uploaded to a staging area, then the submit event is triggered. Within the event
 handler use the `live.ConsumeUploads` helper function to then move the uploaded files to where you need them.
+
+## Live Observer
+
+Live ships an optional, zero-external-dependency runtime and socket observer package at [`github.com/jfyne/live/observer`](observer/) inspired by Erlang `:observer` and Phoenix LiveDashboard. It dogfoods `page.Component[S]` and monitors read-only `Engine.Snapshot()` / `Socket.Snapshot()` telemetry alongside Go runtime stats.
+
+```go
+logs := observer.NewLogBuffer(500)
+slog.SetDefault(slog.New(logs.Wrap(slog.Default().Handler())))
+traffic := observer.NewTrafficTracker(200)
+
+dash, err := observer.New(
+	ctx,
+	observer.WithEngine("app", appEngine),
+	observer.WithLogBuffer(logs),
+	observer.WithTrafficTracker(traffic),
+	observer.WithScriptPath("/debug/live/live.js"),
+)
+if err != nil {
+	return err
+}
+
+mux := http.NewServeMux()
+mux.Handle("/", appEngine)
+mux.Handle("/debug/live/", dash)
+http.ListenAndServe(":8080", traffic.Middleware(mux))
+```
+
+Dashboard tabs:
+
+- **Overview** — inline SVG sparklines (heap alloc, goroutines, GC pause, HTTP req/s), runtime memory breakdown bar, and per-engine counters
+- **Sockets** — live actor mailbox depth, outgoing/backlog counts, event/self/render totals, last render time, uptime, and disconnect action
+- **Goroutines** — grouped `pprof` stack traces by category with a slide-out stack drawer
+- **Logs & Traffic** — live `slog` stream and normalized HTTP route latency/error table (WebSocket upgrades excluded)
+- **System** — Go version, module info, dependencies, and build settings
+
+For custom monitoring, call `engine.Snapshot()` or `socket.Snapshot()` directly (lock-free, safe to call inside event handlers). Key options include `WithTitle`, `WithEngine`, `WithIncludeSelf`, `WithLogBuffer`, `WithTrafficTracker`, `WithSampleInterval`, `WithActions(false)`, `WithScriptPath`, and `WithNavLink`. Keyboard shortcuts: `1`–`5` switch tabs, `/` focuses search, `p` pauses/resumes live ticks, and `Esc` closes the stack drawer.
+
+> **Security:** The observer exposes runtime stack traces, logs, module metadata, and active socket IDs, and allows GC/disconnect actions by default. Protect it behind authentication or bind it to an internal interface in production; pass `observer.WithActions(false)` for read-only mode.
+
+See the [observer example](https://github.com/jfyne/live/tree/master/examples/observer) for a runnable dashboard paired with a live workload playground (`cd examples && go run ./observer`).
 
 ## Development
 

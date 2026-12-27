@@ -1,0 +1,744 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{{.Title}}</title>
+    <style>
+        :root {
+            color-scheme: dark;
+            --bg: #0b1120;
+            --panel: #111827;
+            --panel-2: #0f172a;
+            --border: #1e293b;
+            --text: #e2e8f0;
+            --muted: #94a3b8;
+            --accent: #38bdf8;
+            --green: #34d399;
+            --amber: #fbbf24;
+            --red: #f87171;
+            --violet: #a78bfa;
+        }
+        * { box-sizing: border-box; }
+        body {
+            margin: 0;
+            font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+            background: var(--bg);
+            color: var(--text);
+            font-size: 14px;
+            line-height: 1.45;
+        }
+        a { color: var(--accent); text-decoration: none; }
+        a:hover { text-decoration: underline; }
+        .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12.5px; }
+        .muted { color: var(--muted); }
+        .wrap { max-width: 1320px; margin: 0 auto; padding: 16px 20px 40px; }
+
+        header.topbar {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 12px;
+            align-items: center;
+            justify-content: space-between;
+            padding-bottom: 14px;
+            border-bottom: 1px solid var(--border);
+            margin-bottom: 14px;
+        }
+        .brand { display: flex; align-items: center; gap: 10px; }
+        .brand h1 { margin: 0; font-size: 18px; letter-spacing: -0.02em; }
+        .status-dot {
+            width: 10px;
+            height: 10px;
+            border-radius: 999px;
+            background: var(--red);
+            box-shadow: 0 0 0 3px rgba(248, 113, 113, 0.2);
+        }
+        body.live-connected .status-dot {
+            background: var(--green);
+            box-shadow: 0 0 0 3px rgba(52, 211, 153, 0.2);
+        }
+        .status-label::after { content: "Connecting"; color: var(--muted); font-size: 12px; }
+        body.live-connected .status-label::after { content: "Live"; color: var(--green); }
+        body.live-disconnected .status-label::after { content: "Disconnected"; color: var(--red); }
+
+        .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+        .controls form { display: inline-flex; gap: 8px; align-items: center; margin: 0; }
+        .btn {
+            background: var(--panel);
+            color: var(--text);
+            border: 1px solid #334155;
+            border-radius: 6px;
+            padding: 6px 11px;
+            font-size: 12.5px;
+            font-weight: 500;
+            cursor: pointer;
+            transition: background 120ms, border-color 120ms;
+        }
+        .btn:hover { background: #1e293b; border-color: #475569; }
+        .btn-sm { padding: 4px 8px; font-size: 12px; }
+        .btn-ghost { background: transparent; border-color: var(--border); }
+        .btn-danger { color: #fecaca; border-color: rgba(248, 113, 113, 0.4); }
+        .btn-danger:hover { background: rgba(248, 113, 113, 0.16); border-color: var(--red); }
+        .btn-active { background: rgba(251, 191, 36, 0.16); border-color: var(--amber); color: var(--amber); }
+
+        input, select {
+            background: var(--panel-2);
+            color: var(--text);
+            border: 1px solid #334155;
+            border-radius: 6px;
+            padding: 6px 9px;
+            font-size: 13px;
+        }
+        input:focus, select:focus { outline: none; border-color: var(--accent); }
+
+        nav.tabs {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 4px;
+            border-bottom: 1px solid var(--border);
+            margin-bottom: 16px;
+        }
+        nav.tabs a {
+            padding: 8px 14px;
+            color: var(--muted);
+            border-bottom: 2px solid transparent;
+            font-size: 13px;
+            font-weight: 500;
+            text-decoration: none;
+        }
+        nav.tabs a:hover { color: var(--text); }
+        nav.tabs a.active { color: var(--accent); border-bottom-color: var(--accent); }
+        nav.tabs .kbd {
+            font-size: 10px;
+            color: var(--muted);
+            border: 1px solid var(--border);
+            border-radius: 3px;
+            padding: 0 4px;
+            margin-left: 5px;
+        }
+
+        .grid-4 {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+            gap: 12px;
+            margin-bottom: 14px;
+        }
+        .card {
+            background: var(--panel);
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            padding: 14px 16px;
+        }
+        .card-label { font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+        .card-value { font-size: 24px; font-weight: 600; margin: 4px 0 8px; letter-spacing: -0.02em; }
+        .card-sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
+        .sparkline { width: 100%; height: 56px; display: block; }
+        .membar { width: 100%; height: 16px; display: block; border-radius: 4px; overflow: hidden; margin: 10px 0 8px; }
+        .legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 12px; color: var(--muted); }
+        .legend span { display: inline-flex; align-items: center; gap: 6px; }
+        .swatch { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+
+        .section-head {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 10px;
+            align-items: center;
+            justify-content: space-between;
+            margin-bottom: 10px;
+        }
+        .section-head h2 { margin: 0; font-size: 15px; font-weight: 600; }
+        .filter-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px; }
+        .filter-bar input[type="search"] { min-width: 240px; }
+
+        .table-wrap { overflow-x: auto; }
+        table { width: 100%; border-collapse: collapse; font-size: 13px; }
+        th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+        th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); font-weight: 600; }
+        tbody tr:hover { background: rgba(148, 163, 184, 0.05); }
+        .empty { text-align: center; color: var(--muted); padding: 24px 12px; }
+
+        .badge {
+            display: inline-block;
+            padding: 2px 7px;
+            border-radius: 999px;
+            font-size: 11px;
+            font-weight: 600;
+            background: #1e293b;
+            color: var(--muted);
+        }
+        .b-ok { background: rgba(52, 211, 153, 0.16); color: var(--green); }
+        .b-busy { background: rgba(251, 191, 36, 0.18); color: var(--amber); }
+        .b-err { background: rgba(248, 113, 113, 0.18); color: var(--red); }
+        .cat-live { background: rgba(56, 189, 248, 0.16); color: var(--accent); }
+        .cat-net\/http { background: rgba(52, 211, 153, 0.16); color: var(--green); }
+        .cat-runtime { background: rgba(167, 139, 250, 0.16); color: var(--violet); }
+        .lvl-debug { color: var(--muted); }
+        .lvl-info { color: var(--accent); }
+        .lvl-warn { color: var(--amber); }
+        .lvl-error { color: var(--red); }
+        .st-2xx { color: var(--green); }
+        .st-3xx { color: var(--accent); }
+        .st-4xx { color: var(--amber); }
+        .st-5xx { color: var(--red); }
+
+        .bar-track {
+            width: 84px;
+            height: 6px;
+            background: #1e293b;
+            border-radius: 999px;
+            overflow: hidden;
+            display: inline-block;
+            vertical-align: middle;
+            margin-right: 6px;
+        }
+        .bar-fill { height: 100%; background: var(--accent); }
+        .bar-fill.hot { background: var(--amber); }
+
+        .split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
+        @media (max-width: 900px) { .split { grid-template-columns: minmax(0, 1fr); } }
+        .wrap-val { overflow-wrap: anywhere; }
+
+        .log-list { max-height: 460px; overflow-y: auto; font-size: 12.5px; }
+        .log-row {
+            display: grid;
+            grid-template-columns: 88px 58px 1fr;
+            gap: 8px;
+            padding: 6px 8px;
+            border-bottom: 1px solid var(--border);
+            align-items: baseline;
+        }
+
+        .drawer-backdrop {
+            position: fixed;
+            inset: 0;
+            background: rgba(2, 6, 23, 0.65);
+            z-index: 40;
+        }
+        .drawer {
+            position: fixed;
+            top: 0;
+            right: 0;
+            bottom: 0;
+            width: min(720px, 94vw);
+            background: var(--panel);
+            border-left: 1px solid #334155;
+            z-index: 50;
+            display: flex;
+            flex-direction: column;
+            padding: 18px;
+        }
+        .drawer-head {
+            display: flex;
+            justify-content: space-between;
+            gap: 12px;
+            align-items: flex-start;
+            border-bottom: 1px solid var(--border);
+            padding-bottom: 12px;
+            margin-bottom: 12px;
+        }
+        .drawer-head h3 { margin: 6px 0 4px; font-size: 15px; word-break: break-word; }
+        .drawer-head p { margin: 0; word-break: break-word; }
+        .drawer-count { font-size: 12px; color: var(--muted); margin-left: 8px; }
+        .drawer-actions { display: flex; gap: 6px; flex-shrink: 0; }
+        .stack-pre {
+            flex: 1;
+            overflow: auto;
+            margin: 0;
+            padding: 12px;
+            background: var(--bg);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            font-size: 12px;
+            line-height: 1.5;
+            white-space: pre;
+        }
+
+        #obs-toasts {
+            position: fixed;
+            bottom: 16px;
+            right: 16px;
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            z-index: 60;
+            pointer-events: none;
+        }
+        .toast {
+            background: #1e293b;
+            border: 1px solid #334155;
+            border-left: 3px solid var(--accent);
+            color: var(--text);
+            padding: 9px 13px;
+            border-radius: 6px;
+            font-size: 12.5px;
+            box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+        }
+        .toast.warn { border-left-color: var(--amber); }
+        .kv-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+        @media (max-width: 760px) { .kv-grid { grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); } }
+        .kv { background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+        .kv .k { font-size: 11px; text-transform: uppercase; color: var(--muted); letter-spacing: 0.05em; }
+        .kv .v { font-size: 14px; margin-top: 3px; word-break: break-word; }
+    </style>
+</head>
+<body>
+<div class="wrap" live-hook="ObserverUI">
+    <header class="topbar">
+        <div class="brand">
+            <span class="status-dot" aria-hidden="true"></span>
+            <h1>{{.Title}}</h1>
+            <span class="status-label"></span>
+            <span class="badge mono">up {{uptime .Uptime}}</span>
+        </div>
+        <div class="controls">
+            {{range .NavLinks}}
+            <a class="btn btn-ghost" href="{{.Href}}">{{.Label}}</a>
+            {{end}}
+            <form id="obs-rate" live-change="{{.EvFilter}}">
+                <select name="rate" aria-label="Refresh rate">
+                    <option value="500" {{if eq .State.RateMs 500}}selected{{end}}>500ms</option>
+                    <option value="1000" {{if eq .State.RateMs 1000}}selected{{end}}>1s</option>
+                    <option value="2000" {{if eq .State.RateMs 2000}}selected{{end}}>2s</option>
+                    <option value="5000" {{if eq .State.RateMs 5000}}selected{{end}}>5s</option>
+                </select>
+            </form>
+            <button type="button" class="btn {{if .State.Paused}}btn-active{{end}}" live-click="{{.EvTogglePause}}">
+                {{if .State.Paused}}Resume{{else}}Pause{{end}}
+            </button>
+            {{if .AllowActions}}
+            <button type="button" class="btn" live-click="{{.EvTriggerGC}}">Trigger GC</button>
+            {{end}}
+        </div>
+    </header>
+
+    <nav class="tabs" aria-label="Observer sections">
+        <a href="{{.OverviewURL}}" live-patch data-tab-key="1" class="{{if eq .State.Tab "overview"}}active{{end}}">Overview<span class="kbd">1</span></a>
+        <a href="{{.SocketsURL}}" live-patch data-tab-key="2" class="{{if eq .State.Tab "sockets"}}active{{end}}">Sockets ({{.TotalActive}})<span class="kbd">2</span></a>
+        <a href="{{.GoroutinesURL}}" live-patch data-tab-key="3" class="{{if eq .State.Tab "goroutines"}}active{{end}}">Goroutines ({{.Latest.NumGoroutine}})<span class="kbd">3</span></a>
+        <a href="{{.LogsURL}}" live-patch data-tab-key="4" class="{{if eq .State.Tab "logs"}}active{{end}}">Logs &amp; Traffic<span class="kbd">4</span></a>
+        <a href="{{.SystemURL}}" live-patch data-tab-key="5" class="{{if eq .State.Tab "system"}}active{{end}}">System<span class="kbd">5</span></a>
+    </nav>
+
+    {{if eq .State.Tab "overview"}}
+    <div class="grid-4">
+        <div class="card">
+            <div class="card-label">Heap Alloc</div>
+            <div class="card-value">{{bytes .Latest.HeapAlloc}}</div>
+            {{sparkline .HeapSeries "#38bdf8"}}
+            <div class="card-sub">{{.Latest.HeapObjects}} objects · Total {{bytes .Latest.TotalAlloc}}</div>
+        </div>
+        <div class="card">
+            <div class="card-label">Goroutines</div>
+            <div class="card-value">{{.Latest.NumGoroutine}}</div>
+            {{sparkline .GoroutineSeries "#a78bfa"}}
+            <div class="card-sub">{{.TotalActive}} active sockets · {{.TotalOverflows}} overflows</div>
+        </div>
+        <div class="card">
+            <div class="card-label">Last GC Pause</div>
+            <div class="card-value">{{durationNs .Latest.LastGCPauseNs}}</div>
+            {{sparkline .GCPauseSeries "#34d399"}}
+            <div class="card-sub">{{.Latest.NumGC}} cycles · GC CPU {{percent .Latest.GCCPUFraction}}</div>
+        </div>
+        <div class="card">
+            <div class="card-label">HTTP Throughput</div>
+            <div class="card-value">{{printf "%.1f" .Latest.ReqPerSec}} req/s</div>
+            {{sparkline .RPSSeries "#fbbf24"}}
+            <div class="card-sub">{{.TotalEvents}} events · {{.TotalRenders}} renders · {{.TotalBroadcasts}} broadcasts</div>
+        </div>
+    </div>
+
+    <div class="card" style="margin-bottom: 14px;">
+        <div class="section-head">
+            <h2>Runtime Memory Breakdown</h2>
+            <span class="mono muted">Sys {{bytes .Latest.Sys}}</span>
+        </div>
+        {{membar .Latest.HeapInuse .Latest.HeapIdle .Latest.StackInuse .OtherSys}}
+        <div class="legend">
+            <span><i class="swatch" style="background:#38bdf8"></i>Heap In-use: {{bytes .Latest.HeapInuse}}</span>
+            <span><i class="swatch" style="background:#0ea5e9;opacity:0.45"></i>Heap Idle: {{bytes .Latest.HeapIdle}}</span>
+            <span><i class="swatch" style="background:#a78bfa"></i>Stack: {{bytes .Latest.StackInuse}}</span>
+            <span><i class="swatch" style="background:#475569"></i>Other Sys: {{bytes .OtherSys}}</span>
+        </div>
+    </div>
+
+    <div class="card">
+        <div class="section-head">
+            <h2>Monitored Live Engines</h2>
+        </div>
+        <div class="table-wrap">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Engine</th>
+                        <th>Active</th>
+                        <th>Connections</th>
+                        <th>Disconnects</th>
+                        <th>Events</th>
+                        <th>Self</th>
+                        <th>Renders</th>
+                        <th>Broadcasts</th>
+                        <th>Overflows</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {{range .EngineSummaries}}
+                    <tr>
+                        <td class="mono"><strong>{{.Name}}</strong></td>
+                        <td>{{.ActiveSockets}}</td>
+                        <td>{{.TotalConnections}}</td>
+                        <td>{{.TotalDisconnects}}</td>
+                        <td>{{.TotalEvents}}</td>
+                        <td>{{.TotalSelfEvents}}</td>
+                        <td>{{.TotalRenders}}</td>
+                        <td>{{.TotalBroadcasts}}</td>
+                        <td>{{if gt .TotalOverflows 0}}<span class="badge b-err">{{.TotalOverflows}}</span>{{else}}0{{end}}</td>
+                    </tr>
+                    {{end}}
+                </tbody>
+            </table>
+        </div>
+    </div>
+    {{end}}
+
+    {{if eq .State.Tab "sockets"}}
+    <div class="card">
+        <div class="section-head">
+            <h2>Live Socket Actors</h2>
+            <span class="muted">{{len .SocketRows}} shown</span>
+        </div>
+        <form id="obs-filter" class="filter-bar" live-change="{{.EvFilter}}">
+            <input id="obs-search" type="search" name="q" value="{{.State.Query}}" placeholder="Filter by socket ID or engine... (/)" live-debounce="150">
+            <select name="engine" aria-label="Filter by engine">
+                <option value="" {{if eq .State.EngineFilter ""}}selected{{end}}>All engines</option>
+                {{range .EngineNames}}
+                <option value="{{.}}" {{if eq $.State.EngineFilter .}}selected{{end}}>{{.}}</option>
+                {{end}}
+            </select>
+        </form>
+        <div class="table-wrap">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Engine</th>
+                        <th>Socket ID</th>
+                        <th>State</th>
+                        <th>Mailbox</th>
+                        <th>Out / Backlog</th>
+                        <th>Events</th>
+                        <th>Self</th>
+                        <th>Renders</th>
+                        <th>Last Render</th>
+                        <th>Uptime</th>
+                        {{if .AllowActions}}<th>Action</th>{{end}}
+                    </tr>
+                </thead>
+                <tbody>
+                    {{if .SocketRows}}
+                    {{range .SocketRows}}
+                    <tr>
+                        <td class="mono">{{.Engine}}</td>
+                        <td class="mono">{{.ID}}{{if .IsSelf}} <span class="badge">you</span>{{end}}</td>
+                        <td>{{if .Busy}}<span class="badge b-busy">busy</span>{{else}}<span class="badge b-ok">idle</span>{{end}}</td>
+                        <td class="mono">
+                            <span class="bar-track"><span class="bar-fill {{if gt .MailboxPct 50}}hot{{end}}" style="width:{{.MailboxPct}}%"></span></span>
+                            {{.MailboxLen}}/{{.MailboxLimit}}
+                        </td>
+                        <td class="mono">{{.Outgoing}} / {{.BacklogLen}} ({{bytes .BacklogBytes}})</td>
+                        <td>{{.Events}}</td>
+                        <td>{{.SelfEvents}}</td>
+                        <td>{{.Renders}}</td>
+                        <td class="mono">{{duration .LastRender}}</td>
+                        <td class="mono muted">{{.Uptime}}</td>
+                        {{if $.AllowActions}}
+                        <td>
+                            {{if not .IsSelf}}
+                            <button type="button" class="btn btn-sm btn-danger" live-click="{{$.EvDisconnectSocket}}" live-value-engine="{{.Engine}}" live-value-id="{{.ID}}">Disconnect</button>
+                            {{else}}
+                            <span class="muted">—</span>
+                            {{end}}
+                        </td>
+                        {{end}}
+                    </tr>
+                    {{end}}
+                    {{else}}
+                    <tr><td colspan="11" class="empty">No matching sockets connected.</td></tr>
+                    {{end}}
+                </tbody>
+            </table>
+        </div>
+    </div>
+    {{end}}
+
+    {{if eq .State.Tab "goroutines"}}
+    <div class="card">
+        <div class="section-head">
+            <h2>Goroutine Groups</h2>
+            <span class="muted">{{len .GoroutineGroups}} groups · {{.TotalGoroutines}} total</span>
+        </div>
+        <form id="obs-filter" class="filter-bar" live-change="{{.EvFilter}}">
+            <input id="obs-search" type="search" name="q" value="{{.State.Query}}" placeholder="Filter function, file, or ID... (/)" live-debounce="150">
+            <select name="cat" aria-label="Filter by category">
+                <option value="" {{if eq .State.CatFilter ""}}selected{{end}}>All categories</option>
+                <option value="live" {{if eq .State.CatFilter "live"}}selected{{end}}>live</option>
+                <option value="net/http" {{if eq .State.CatFilter "net/http"}}selected{{end}}>net/http</option>
+                <option value="runtime" {{if eq .State.CatFilter "runtime"}}selected{{end}}>runtime</option>
+                <option value="other" {{if eq .State.CatFilter "other"}}selected{{end}}>other</option>
+            </select>
+        </form>
+        <div class="table-wrap">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Count</th>
+                        <th>Category</th>
+                        <th>Top Function</th>
+                        <th>Location</th>
+                        <th>Stack</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {{if .GoroutineGroups}}
+                    {{range .GoroutineGroups}}
+                    <tr>
+                        <td class="mono"><strong>{{.Count}}</strong></td>
+                        <td><span class="badge cat-{{.Category}}">{{.Category}}</span></td>
+                        <td class="mono">{{.TopFunc}}</td>
+                        <td class="mono muted">{{.TopFile}}</td>
+                        <td><a class="btn btn-sm" live-patch href="{{$.State.GroupURL .ID}}">Inspect</a></td>
+                    </tr>
+                    {{end}}
+                    {{else}}
+                    <tr><td colspan="5" class="empty">No goroutine groups match the current filter.</td></tr>
+                    {{end}}
+                </tbody>
+            </table>
+        </div>
+    </div>
+    {{.DrawerHTML}}
+    {{end}}
+
+    {{if eq .State.Tab "logs"}}
+    <form id="obs-filter" class="filter-bar" live-change="{{.EvFilter}}">
+        <input id="obs-search" type="search" name="q" value="{{.State.Query}}" placeholder="Filter logs or request paths... (/)" live-debounce="150">
+        {{if .HasLogs}}
+        <select name="level" aria-label="Minimum log level">
+            <option value="debug" {{if eq .State.LevelFilter "debug"}}selected{{end}}>Debug+</option>
+            <option value="info" {{if eq .State.LevelFilter "info"}}selected{{end}}>Info+</option>
+            <option value="warn" {{if eq .State.LevelFilter "warn"}}selected{{end}}>Warn+</option>
+            <option value="error" {{if eq .State.LevelFilter "error"}}selected{{end}}>Error</option>
+        </select>
+        {{end}}
+    </form>
+
+    <div class="split">
+        <div class="card">
+            <div class="section-head">
+                <h2>Structured Logs ({{.LogTotal}} captured)</h2>
+                {{if and .AllowActions .HasLogs}}
+                <button type="button" class="btn btn-sm btn-ghost" live-click="{{.EvClearLogs}}">Clear</button>
+                {{end}}
+            </div>
+            {{if .HasLogs}}
+            <div class="log-list" live-update="replace">
+                {{if .Logs}}
+                {{range .Logs}}
+                <div class="log-row mono">
+                    <span class="muted">{{timeMsFmt .Time}}</span>
+                    <span class="{{levelClass .Level}}">{{levelName .Level}}</span>
+                    <span>{{.Message}}{{if .Attrs}} <span class="muted">{{.Attrs}}</span>{{end}}</span>
+                </div>
+                {{end}}
+                {{else}}
+                <div class="empty">No matching log entries.</div>
+                {{end}}
+            </div>
+            {{else}}
+            <div class="empty">Attach a LogBuffer with <code>observer.WithLogBuffer</code> to stream slog records.</div>
+            {{end}}
+        </div>
+
+        <div class="card">
+            <div class="section-head">
+                <h2>HTTP Traffic ({{.Traffic.TotalRequests}} req · {{.Traffic.TotalErrors}} err)</h2>
+                {{if and .AllowActions .HasTraffic}}
+                <button type="button" class="btn btn-sm btn-ghost" live-click="{{.EvClearTraffic}}">Clear</button>
+                {{end}}
+            </div>
+            {{if .HasTraffic}}
+            <div class="table-wrap" style="margin-bottom: 12px;">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Route</th>
+                            <th>Count</th>
+                            <th>2xx/4xx/5xx</th>
+                            <th>Avg</th>
+                            <th>P95</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {{if .Traffic.Routes}}
+                        {{range .Traffic.Routes}}
+                        <tr>
+                            <td class="mono">{{.Route}}</td>
+                            <td>{{.Count}}</td>
+                            <td class="mono"><span class="st-2xx">{{.Status2xx}}</span> / <span class="st-4xx">{{.Status4xx}}</span> / <span class="st-5xx">{{.Status5xx}}</span></td>
+                            <td class="mono">{{duration .Avg}}</td>
+                            <td class="mono">{{duration .P95}}</td>
+                        </tr>
+                        {{end}}
+                        {{else}}
+                        <tr><td colspan="5" class="empty">No routes recorded yet.</td></tr>
+                        {{end}}
+                    </tbody>
+                </table>
+            </div>
+            <div class="log-list">
+                {{range .Traffic.Recent}}
+                <div class="log-row mono">
+                    <span class="muted">{{timeFmt .Time}}</span>
+                    <span class="{{statusClass .Status}}">{{.Status}}</span>
+                    <span>{{.Method}} {{.Path}} <span class="muted">{{duration .Duration}} · {{bytesInt .Bytes}}</span></span>
+                </div>
+                {{end}}
+            </div>
+            {{else}}
+            <div class="empty">Attach a TrafficTracker with <code>observer.WithTrafficTracker</code> to monitor HTTP requests.</div>
+            {{end}}
+        </div>
+    </div>
+    {{end}}
+
+    {{if eq .State.Tab "system"}}
+    <div class="card" style="margin-bottom: 14px;">
+        <div class="section-head">
+            <h2>Process &amp; Build</h2>
+        </div>
+        <div class="kv-grid">
+            <div class="kv"><div class="k">Go Version</div><div class="v mono">{{.Build.GoVersion}}</div></div>
+            <div class="kv"><div class="k">Module</div><div class="v mono">{{if .Build.ModulePath}}{{.Build.ModulePath}}{{else}}—{{end}}</div></div>
+            <div class="kv"><div class="k">Version</div><div class="v mono">{{if .Build.Version}}{{.Build.Version}}{{else}}—{{end}}</div></div>
+            <div class="kv"><div class="k">Platform</div><div class="v mono">{{.Build.GOOS}}/{{.Build.GOARCH}}</div></div>
+            <div class="kv"><div class="k">CPU / GOMAXPROCS</div><div class="v mono">{{.Build.NumCPU}} / {{.Build.GOMAXPROCS}}</div></div>
+            <div class="kv"><div class="k">Uptime</div><div class="v mono">{{uptime .Uptime}}</div></div>
+        </div>
+    </div>
+
+    <form id="obs-filter" class="filter-bar" live-change="{{.EvFilter}}">
+        <input id="obs-search" type="search" name="q" value="{{.State.Query}}" placeholder="Filter modules or build settings... (/)" live-debounce="150">
+    </form>
+
+    <div class="split">
+        <div class="card">
+            <div class="section-head"><h2>Module Dependencies ({{len .Deps}})</h2></div>
+            <div class="table-wrap">
+                <table>
+                    <thead><tr><th>Path</th><th>Version</th></tr></thead>
+                    <tbody>
+                        {{if .Deps}}
+                        {{range .Deps}}
+                        <tr>
+                            <td class="mono">{{.Path}}</td>
+                            <td class="mono muted">{{.Version}}{{if .Replace}} → {{.Replace}}{{end}}</td>
+                        </tr>
+                        {{end}}
+                        {{else}}
+                        <tr><td colspan="2" class="empty">No matching modules.</td></tr>
+                        {{end}}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+        <div class="card">
+            <div class="section-head"><h2>Build Settings ({{len .Settings}})</h2></div>
+            <div class="table-wrap">
+                <table>
+                    <thead><tr><th>Key</th><th>Value</th></tr></thead>
+                    <tbody>
+                        {{if .Settings}}
+                        {{range .Settings}}
+                        <tr>
+                            <td class="mono">{{.Key}}</td>
+                            <td class="mono muted wrap-val">{{.Value}}</td>
+                        </tr>
+                        {{end}}
+                        {{else}}
+                        <tr><td colspan="2" class="empty">No matching build settings.</td></tr>
+                        {{end}}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+    {{end}}
+</div>
+
+<div id="obs-toasts" aria-live="polite"></div>
+
+<script>
+window.Hooks = window.Hooks || {};
+window.Hooks.ObserverUI = {
+    mounted() {
+        const abort = new AbortController();
+        this._obsAbort = abort;
+
+        this.handleEvent("toast", (payload) => {
+            if (!payload || !payload.message) return;
+            const host = document.getElementById("obs-toasts");
+            if (!host) return;
+            const el = document.createElement("div");
+            el.className = "toast" + (payload.kind === "warn" ? " warn" : "");
+            el.textContent = String(payload.message);
+            host.appendChild(el);
+            setTimeout(() => el.remove(), 3500);
+        });
+
+        window.addEventListener("keydown", (e) => {
+            const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : "";
+            if (tag === "input" || tag === "textarea" || tag === "select" || e.metaKey || e.ctrlKey || e.altKey) {
+                return;
+            }
+            if (e.key === "/") {
+                const input = document.getElementById("obs-search");
+                if (input) {
+                    e.preventDefault();
+                    input.focus();
+                }
+                return;
+            }
+            if (e.key === "p") {
+                this.pushEvent({ t: "{{.EvTogglePause}}" });
+                return;
+            }
+            if (e.key >= "1" && e.key <= "5") {
+                const link = document.querySelector(`nav.tabs a[data-tab-key="${e.key}"]`);
+                if (link) {
+                    link.click();
+                }
+            }
+        }, { signal: abort.signal });
+
+        document.addEventListener("click", (e) => {
+            const btn = e.target && e.target.closest ? e.target.closest("[data-copy-target]") : null;
+            if (!btn) return;
+            const target = document.getElementById(btn.getAttribute("data-copy-target"));
+            if (!target || !navigator.clipboard) return;
+            navigator.clipboard.writeText(target.textContent || "").then(() => {
+                const prev = btn.textContent;
+                btn.textContent = "Copied";
+                setTimeout(() => { btn.textContent = prev; }, 1400);
+            }).catch(() => {});
+        }, { signal: abort.signal });
+    },
+    destroyed() {
+        if (this._obsAbort) {
+            this._obsAbort.abort();
+            this._obsAbort = null;
+        }
+    }
+};
+</script>
+<script type="text/javascript" src="{{.ScriptPath}}"></script>
+</body>
+</html>

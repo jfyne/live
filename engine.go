@@ -285,6 +285,7 @@ func (e *Engine) connectSocket(ctx context.Context, r *http.Request, c *websocke
 		sock := newSocket(e, id)
 		sock.assignWS(c)
 		sock.canSync = canSync
+		sock.useActor.Store(true)
 		if mountTask != nil {
 			sock.mailbox.enqueue(func(aCtx context.Context) {
 				mountTask(sock, aCtx)
@@ -301,6 +302,7 @@ func (e *Engine) connectSocket(ctx context.Context, r *http.Request, c *websocke
 	sock := newSocket(e, SocketID(NewID()))
 	sock.assignWS(c)
 	sock.canSync = canSync
+	sock.useActor.Store(true)
 	if mountTask != nil {
 		sock.mailbox.enqueue(func(aCtx context.Context) {
 			mountTask(sock, aCtx)
@@ -757,9 +759,8 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 
 	mountErrC := make(chan error, 1)
 	mountTask := func(s *Socket, actorCtx context.Context) {
-		s.mounting = true
+		s.beginMount()
 		assigns, err := e.Handler.MountHandler(actorCtx, s)
-		s.mounting = false
 		if err != nil {
 			s.discardPendingGo()
 			s.cancelActor()

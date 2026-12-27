@@ -104,14 +104,17 @@ type Socket struct {
 	uploads       UploadContext
 
 	mailbox      actorMailbox
+	useActor     atomic.Bool
 	actorStarted atomic.Bool
 	actorMu      sync.Mutex
+	actorStopped bool
 	actorCtx     context.Context
 	actorCancel  context.CancelFunc
-	// mounting and pendingGo are only accessed on the socket's actor goroutine.
+	// mounting and pendingGo are guarded by actorMu.
 	mounting  bool
 	pendingGo []func(context.Context)
 	done      chan struct{}
+	doneOnce  sync.Once
 
 	// stateMu guards the state of this socket in the store.
 	stateMu      sync.Mutex
@@ -125,7 +128,7 @@ type Socket struct {
 // sends any patches to the client, and updates the stored render tree.
 // It is safe for concurrent use.
 func (s *Socket) Render(ctx context.Context) error {
-	if !s.actorStarted.Load() || s.inActor(ctx) {
+	if !s.useActor.Load() || s.inActor(ctx) {
 		return s.renderDirect(ctx)
 	}
 	var renderErr error
@@ -352,11 +355,12 @@ func (s *Socket) Go(fn func(ctx context.Context)) {
 	if fn == nil || !s.connected {
 		return
 	}
+	s.actorMu.Lock()
 	if s.mounting {
 		s.pendingGo = append(s.pendingGo, fn)
+		s.actorMu.Unlock()
 		return
 	}
-	s.actorMu.Lock()
 	actorCtx := s.actorCtx
 	s.actorMu.Unlock()
 	if actorCtx == nil || actorCtx.Err() != nil {
@@ -365,16 +369,21 @@ func (s *Socket) Go(fn func(ctx context.Context)) {
 	go fn(actorCtx)
 }
 
+func (s *Socket) beginMount() {
+	s.actorMu.Lock()
+	s.mounting = true
+	s.pendingGo = nil
+	s.actorMu.Unlock()
+}
+
 func (s *Socket) flushPendingGo() {
-	if len(s.pendingGo) == 0 {
-		return
-	}
+	s.actorMu.Lock()
+	s.mounting = false
 	pending := s.pendingGo
 	s.pendingGo = nil
-	s.actorMu.Lock()
 	actorCtx := s.actorCtx
 	s.actorMu.Unlock()
-	if actorCtx == nil || actorCtx.Err() != nil {
+	if len(pending) == 0 || actorCtx == nil || actorCtx.Err() != nil {
 		return
 	}
 	for _, fn := range pending {
@@ -383,7 +392,10 @@ func (s *Socket) flushPendingGo() {
 }
 
 func (s *Socket) discardPendingGo() {
+	s.actorMu.Lock()
+	s.mounting = false
 	s.pendingGo = nil
+	s.actorMu.Unlock()
 }
 
 // deleteState marks this socket deleted and, when remove is true, removes its
@@ -410,15 +422,22 @@ func (s *Socket) inActor(ctx context.Context) bool {
 	return actorSocket(ctx) == s
 }
 
+func (s *Socket) closeDone() {
+	if s.done != nil {
+		s.doneOnce.Do(func() { close(s.done) })
+	}
+}
+
 func (s *Socket) startActor(ctx context.Context) {
 	s.actorMu.Lock()
-	if s.actorStarted.Load() {
+	if s.actorStarted.Load() || s.actorStopped {
 		s.actorMu.Unlock()
 		return
 	}
 	actorCtx, actorCancel := context.WithCancel(ctx)
 	s.actorCtx = actorCtx
 	s.actorCancel = actorCancel
+	s.useActor.Store(true)
 	s.actorStarted.Store(true)
 	s.actorMu.Unlock()
 	go s.operate(actorCtx)
@@ -434,15 +453,24 @@ func (s *Socket) cancelActor() {
 }
 
 func (s *Socket) stopActor() {
-	s.cancelActor()
+	s.actorMu.Lock()
+	s.actorStopped = true
+	cancel := s.actorCancel
+	started := s.actorStarted.Load()
+	s.actorMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	s.mailbox.close()
-	if s.actorStarted.Load() {
+	if started {
 		<-s.done
+	} else {
+		s.closeDone()
 	}
 }
 
 func (s *Socket) do(ctx context.Context, fn func(context.Context)) error {
-	if s.inActor(ctx) || !s.actorStarted.Load() {
+	if s.inActor(ctx) || !s.useActor.Load() {
 		fn(ctx)
 		return nil
 	}
@@ -472,7 +500,7 @@ func (s *Socket) do(ctx context.Context, fn func(context.Context)) error {
 }
 
 func (s *Socket) enqueueAsync(fn func(context.Context)) bool {
-	if !s.actorStarted.Load() {
+	if !s.useActor.Load() {
 		fn(context.Background())
 		return true
 	}
@@ -510,9 +538,7 @@ func (s *Socket) Self(ctx context.Context, event string, data any) error {
 }
 
 func (s *Socket) operate(ctx context.Context) {
-	if s.done != nil {
-		defer close(s.done)
-	}
+	defer s.closeDone()
 	defer s.mailbox.close()
 	actorCtx := contextWithActorSocket(ctx, s)
 	for {

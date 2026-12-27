@@ -70,7 +70,7 @@ func parseGoroutineProfile(raw string) ([]GoroutineGroup, int) {
 				continue
 			}
 		}
-		if curCount > 0 && strings.HasPrefix(line, "#") {
+		if curCount > 0 && strings.HasPrefix(line, "#\t") {
 			curLines = append(curLines, line)
 		}
 	}
@@ -89,7 +89,7 @@ func parseGoroutineProfile(raw string) ([]GoroutineGroup, int) {
 }
 
 func parsePprofFrame(line string) (fn, file string, ok bool) {
-	if !strings.HasPrefix(line, "#") {
+	if !strings.HasPrefix(line, "#\t") {
 		return "", "", false
 	}
 	raw := strings.Split(strings.TrimPrefix(line, "#"), "\t")

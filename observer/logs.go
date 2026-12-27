@@ -9,7 +9,11 @@ import (
 	"time"
 )
 
-const defaultLogCapacity = 500
+const (
+	defaultLogCapacity = 500
+	maxLogMsgLen       = 1024
+	maxLogAttrsLen     = 2048
+)
 
 // LogEntry is a single structured log record captured by LogBuffer.
 type LogEntry struct {
@@ -44,6 +48,11 @@ func NewLogBuffer(capacity int) *LogBuffer {
 
 // Wrap returns an slog.Handler that records every log entry into b while also
 // forwarding it to next (if non-nil).
+//
+// Do not pass slog.Default().Handler() as next when calling slog.SetDefault
+// with the returned handler: slog's built-in default handler writes through
+// the log package, which SetDefault redirects back into the new handler and
+// deadlocks. Pass a concrete handler such as slog.NewTextHandler(os.Stderr, nil).
 func (b *LogBuffer) Wrap(next slog.Handler) slog.Handler {
 	return &bufferHandler{
 		buf:  b,
@@ -59,6 +68,8 @@ func (b *LogBuffer) Record(t time.Time, level slog.Level, msg, attrs string) {
 	if t.IsZero() {
 		t = time.Now()
 	}
+	msg = clipString(msg, maxLogMsgLen)
+	attrs = clipString(attrs, maxLogAttrsLen)
 	b.mu.Lock()
 	b.seq++
 	entry := LogEntry{
@@ -140,7 +151,7 @@ type bufferHandler struct {
 	buf    *LogBuffer
 	next   slog.Handler
 	groups []string
-	attrs  []slog.Attr
+	prefix string // attrs already formatted with the groups open at WithAttrs time
 }
 
 func (h *bufferHandler) Enabled(ctx context.Context, level slog.Level) bool {
@@ -152,12 +163,10 @@ func (h *bufferHandler) Enabled(ctx context.Context, level slog.Level) bool {
 
 func (h *bufferHandler) Handle(ctx context.Context, r slog.Record) error {
 	var sb strings.Builder
-	for _, a := range h.attrs {
-		appendAttr(&sb, h.groups, a)
-	}
+	sb.WriteString(h.prefix)
 	r.Attrs(func(a slog.Attr) bool {
 		appendAttr(&sb, h.groups, a)
-		return true
+		return sb.Len() <= maxLogAttrsLen
 	})
 	h.buf.Record(r.Time, r.Level, r.Message, sb.String())
 	if h.next != nil {
@@ -170,9 +179,14 @@ func (h *bufferHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 	if len(attrs) == 0 {
 		return h
 	}
-	combined := make([]slog.Attr, len(h.attrs)+len(attrs))
-	copy(combined, h.attrs)
-	copy(combined[len(h.attrs):], attrs)
+	var sb strings.Builder
+	sb.WriteString(h.prefix)
+	for _, a := range attrs {
+		appendAttr(&sb, h.groups, a)
+		if sb.Len() > maxLogAttrsLen {
+			break
+		}
+	}
 	var next slog.Handler
 	if h.next != nil {
 		next = h.next.WithAttrs(attrs)
@@ -181,7 +195,7 @@ func (h *bufferHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 		buf:    h.buf,
 		next:   next,
 		groups: h.groups,
-		attrs:  combined,
+		prefix: clipString(sb.String(), maxLogAttrsLen),
 	}
 }
 
@@ -200,11 +214,14 @@ func (h *bufferHandler) WithGroup(name string) slog.Handler {
 		buf:    h.buf,
 		next:   next,
 		groups: groups,
-		attrs:  h.attrs,
+		prefix: h.prefix,
 	}
 }
 
 func appendAttr(sb *strings.Builder, groups []string, a slog.Attr) {
+	if sb.Len() > maxLogAttrsLen {
+		return
+	}
 	a.Value = a.Value.Resolve()
 	if a.Equal(slog.Attr{}) {
 		return
@@ -218,6 +235,9 @@ func appendAttr(sb *strings.Builder, groups []string, a slog.Attr) {
 		}
 		for _, sub := range a.Value.Group() {
 			appendAttr(sb, subGroups, sub)
+			if sb.Len() > maxLogAttrsLen {
+				return
+			}
 		}
 		return
 	}
@@ -230,5 +250,9 @@ func appendAttr(sb *strings.Builder, groups []string, a slog.Attr) {
 	}
 	sb.WriteString(a.Key)
 	sb.WriteByte('=')
+	if a.Value.Kind() == slog.KindString {
+		sb.WriteString(clipString(a.Value.String(), maxLogAttrsLen))
+		return
+	}
 	fmt.Fprint(sb, a.Value)
 }

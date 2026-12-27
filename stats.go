@@ -23,7 +23,10 @@ type SocketSnapshot struct {
 	Renders          uint64
 	MessagesSent     uint64
 	LastRender       time.Duration
-	LastActivityAt   time.Time
+	// LastActivityAt is the timestamp of the socket's most recent activity
+	// (client event, self/broadcast event, render, or outbound Send).
+	// Zero if no activity has occurred yet.
+	LastActivityAt time.Time
 }
 
 // EngineSnapshot is a point-in-time, read-only view of an Engine and its
@@ -40,9 +43,9 @@ type EngineSnapshot struct {
 	Sockets          []SocketSnapshot
 }
 
-// Snapshot returns a non-blocking, read-only view of this socket's actor
-// mailbox, outgoing queue, and counters. Safe to call from any goroutine,
-// including inside an actor handler.
+// Snapshot returns a read-only view of this socket's actor mailbox, outgoing
+// queue, and counters without blocking on the socket's actor goroutine. Safe
+// to call from any goroutine, including inside an actor handler.
 func (s *Socket) Snapshot() SocketSnapshot {
 	if s == nil {
 		return SocketSnapshot{}
@@ -72,9 +75,10 @@ func (s *Socket) Snapshot() SocketSnapshot {
 	}
 }
 
-// Snapshot returns a non-blocking, read-only view of this engine's aggregate
-// counters and active sockets, sorted deterministically by ConnectedAt then ID.
-// Safe to call from any goroutine, including inside an event handler.
+// Snapshot returns a read-only view of this engine's aggregate counters and
+// active sockets, sorted deterministically by ConnectedAt then ID, without
+// blocking on any socket's actor goroutine. Safe to call from any goroutine,
+// including inside an event handler.
 func (e *Engine) Snapshot() EngineSnapshot {
 	if e == nil {
 		return EngineSnapshot{}

@@ -93,7 +93,7 @@ type Engine struct {
 	acceptOptions    *websocket.AcceptOptions
 	socketStateStore SocketStateStore
 
-	// Lock-free aggregate telemetry read by Snapshot().
+	// Atomic aggregate telemetry read by Snapshot().
 	totalConnections atomic.Uint64
 	totalDisconnects atomic.Uint64
 	totalEvents      atomic.Uint64
@@ -1156,4 +1156,17 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 			return nil
 		}
 	}
+}
+
+// DisconnectSocket drops sock like DeleteSocket, using close code 1012
+// (StatusServiceRestart) so connected clients transition to disconnected and
+// automatically reconnect. The socket's stored state is removed, so the client
+// mounts again with fresh state. DeleteSocket closes with 1001 (StatusGoingAway),
+// after which clients stay disconnected.
+func (e *Engine) DisconnectSocket(sock *Socket) {
+	if e == nil || sock == nil {
+		return
+	}
+	sock.setActorCloseStatus(websocket.StatusServiceRestart)
+	e.DeleteSocket(sock)
 }

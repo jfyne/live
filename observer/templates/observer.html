@@ -405,9 +405,9 @@
     <div class="card">
         <div class="section-head">
             <h2>Live Socket Actors</h2>
-            <span class="muted">{{len .SocketRows}} shown</span>
+            <span class="muted">{{if gt .SocketOmitted 0}}Showing {{len .SocketRows}} of {{.SocketMatched}} ({{.SocketOmitted}} more — use filter){{else}}{{len .SocketRows}} shown{{end}}</span>
         </div>
-        <form id="obs-filter" class="filter-bar" live-change="{{.EvFilter}}">
+        <form id="obs-filter-{{.State.Tab}}" class="filter-bar" live-change="{{.EvFilter}}">
             <input id="obs-search" type="search" name="q" value="{{.State.Query}}" placeholder="Filter by socket ID or engine... (/)" live-debounce="150">
             <select name="engine" aria-label="Filter by engine">
                 <option value="" {{if eq .State.EngineFilter ""}}selected{{end}}>All engines</option>
@@ -461,6 +461,9 @@
                         {{end}}
                     </tr>
                     {{end}}
+                    {{if gt .SocketOmitted 0}}
+                    <tr><td colspan="{{if $.AllowActions}}11{{else}}10{{end}}" class="empty">{{.SocketOmitted}} more matching sockets hidden — use the search or engine filter.</td></tr>
+                    {{end}}
                     {{else}}
                     <tr><td colspan="11" class="empty">No matching sockets connected.</td></tr>
                     {{end}}
@@ -476,7 +479,7 @@
             <h2>Goroutine Groups</h2>
             <span class="muted">{{len .GoroutineGroups}} groups · {{.TotalGoroutines}} total</span>
         </div>
-        <form id="obs-filter" class="filter-bar" live-change="{{.EvFilter}}">
+        <form id="obs-filter-{{.State.Tab}}" class="filter-bar" live-change="{{.EvFilter}}">
             <input id="obs-search" type="search" name="q" value="{{.State.Query}}" placeholder="Filter function, file, or ID... (/)" live-debounce="150">
             <select name="cat" aria-label="Filter by category">
                 <option value="" {{if eq .State.CatFilter ""}}selected{{end}}>All categories</option>
@@ -519,7 +522,7 @@
     {{end}}
 
     {{if eq .State.Tab "logs"}}
-    <form id="obs-filter" class="filter-bar" live-change="{{.EvFilter}}">
+    <form id="obs-filter-{{.State.Tab}}" class="filter-bar" live-change="{{.EvFilter}}">
         <input id="obs-search" type="search" name="q" value="{{.State.Query}}" placeholder="Filter logs or request paths... (/)" live-debounce="150">
         {{if .HasLogs}}
         <select name="level" aria-label="Minimum log level">
@@ -625,7 +628,7 @@
         </div>
     </div>
 
-    <form id="obs-filter" class="filter-bar" live-change="{{.EvFilter}}">
+    <form id="obs-filter-{{.State.Tab}}" class="filter-bar" live-change="{{.EvFilter}}">
         <input id="obs-search" type="search" name="q" value="{{.State.Query}}" placeholder="Filter modules or build settings... (/)" live-debounce="150">
     </form>
 
@@ -692,6 +695,13 @@ window.Hooks.ObserverUI = {
             el.textContent = String(payload.message);
             host.appendChild(el);
             setTimeout(() => el.remove(), 3500);
+        });
+
+        // Keep filters in the URL (for reloads and reconnects) without adding a
+        // history entry per edit.
+        this.handleEvent("replace-url", (query) => {
+            const search = typeof query === "string" && query !== "" ? "?" + query : "";
+            window.history.replaceState({}, "", window.location.pathname + search);
         });
 
         window.addEventListener("keydown", (e) => {

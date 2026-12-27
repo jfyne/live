@@ -560,7 +560,7 @@ Live ships an optional, zero-external-dependency runtime and socket observer pac
 
 ```go
 logs := observer.NewLogBuffer(500)
-slog.SetDefault(slog.New(logs.Wrap(slog.Default().Handler())))
+slog.SetDefault(slog.New(logs.Wrap(slog.NewTextHandler(os.Stderr, nil))))
 traffic := observer.NewTrafficTracker(200)
 
 dash, err := observer.New(
@@ -588,7 +588,7 @@ Dashboard tabs:
 - **Logs & Traffic** — live `slog` stream and normalized HTTP route latency/error table (WebSocket upgrades excluded)
 - **System** — Go version, module info, dependencies, and build settings
 
-For custom monitoring, call `engine.Snapshot()` or `socket.Snapshot()` directly (lock-free, safe to call inside event handlers). Key options include `WithTitle`, `WithEngine`, `WithIncludeSelf`, `WithLogBuffer`, `WithTrafficTracker`, `WithSampleInterval`, `WithActions(false)`, `WithScriptPath`, and `WithNavLink`. Keyboard shortcuts: `1`–`5` switch tabs, `/` focuses search, `p` pauses/resumes live ticks, and `Esc` closes the stack drawer.
+For custom monitoring, call `engine.Snapshot()` or `socket.Snapshot()` directly (read-only snapshots safe to call from any goroutine, including inside event handlers). Key options include `WithTitle`, `WithEngine`, `WithIncludeSelf`, `WithLogBuffer`, `WithTrafficTracker`, `WithSampleInterval`, `WithActions(false)`, `WithScriptPath`, and `WithNavLink`. Keyboard shortcuts: `1`–`5` switch tabs, `/` focuses search, `p` pauses/resumes live ticks, and `Esc` closes the stack drawer.
 
 > **Security:** The observer exposes runtime stack traces, logs, module metadata, and active socket IDs, and allows GC/disconnect actions by default. Protect it behind authentication or bind it to an internal interface in production; pass `observer.WithActions(false)` for read-only mode.
 

@@ -16,7 +16,7 @@
 // # Quick Start
 //
 //	logs := observer.NewLogBuffer(500)
-//	slog.SetDefault(slog.New(logs.Wrap(slog.Default().Handler())))
+//	slog.SetDefault(slog.New(logs.Wrap(slog.NewTextHandler(os.Stderr, nil))))
 //	traffic := observer.NewTrafficTracker(200)
 //
 //	dash, err := observer.New(

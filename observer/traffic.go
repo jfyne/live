@@ -16,6 +16,8 @@ const (
 	maxDistinctRoutes      = 100
 	routeLatencyWindow     = 256
 	rpsWindowSeconds       = 10
+	maxMethodLen           = 16
+	maxPathLen             = 256
 )
 
 // RequestEntry represents a single observed HTTP request.
@@ -110,13 +112,46 @@ func (t *TrafficTracker) Middleware(next http.Handler) http.Handler {
 		}
 		start := time.Now()
 		rec := &responseRecorder{ResponseWriter: w, status: http.StatusOK}
+		done := false
+		defer func() {
+			status := rec.status
+			if !done && !rec.wroteHeader {
+				status = http.StatusInternalServerError
+			}
+			t.recordRoute(start, r.Method, r.URL.Path, routeLabel(r, status), status, time.Since(start), rec.bytes)
+		}()
 		next.ServeHTTP(rec, r)
-		t.record(start, r.Method, r.URL.Path, rec.status, time.Since(start), rec.bytes)
+		done = true
 	})
 }
 
+func clipString(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	return strings.ToValidUTF8(s[:maxBytes], "") + "…"
+}
+
+// routeLabel prefers the matched ServeMux pattern (ignoring root catch-all
+// patterns) and collapses unmatched 404s so scanner paths cannot fill the table.
+func routeLabel(r *http.Request, status int) string {
+	if p := r.Pattern; p != "" && p != "/" && !strings.HasSuffix(p, " /") {
+		return normalizeRoute(p)
+	}
+	if status == http.StatusNotFound {
+		return "(not found)"
+	}
+	return normalizeRoute(r.URL.Path)
+}
+
 func (t *TrafficTracker) record(at time.Time, method, path string, status int, dur time.Duration, bytes int) {
-	normRoute := normalizeRoute(path)
+	t.recordRoute(at, method, path, normalizeRoute(path), status, dur, bytes)
+}
+
+func (t *TrafficTracker) recordRoute(at time.Time, method, path, normRoute string, status int, dur time.Duration, bytes int) {
+	method = clipString(method, maxMethodLen)
+	path = clipString(path, maxPathLen)
+	normRoute = clipString(normRoute, maxPathLen)
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -140,14 +175,15 @@ func (t *TrafficTracker) record(at time.Time, method, path string, status int, d
 		t.totalErrors++
 	}
 
-	sec := at.Unix()
+	// Count at completion so slow (>=10s) or out-of-order requests never reset a newer bucket.
+	sec := at.Add(dur).Unix()
 	slot := int(sec % rpsWindowSeconds)
 	if slot < 0 {
 		slot += rpsWindowSeconds
 	}
-	if t.buckets[slot].sec != sec {
+	if t.buckets[slot].sec < sec {
 		t.buckets[slot] = secBucket{sec: sec, count: 1}
-	} else {
+	} else if t.buckets[slot].sec == sec {
 		t.buckets[slot].count++
 	}
 
@@ -323,6 +359,10 @@ type responseRecorder struct {
 
 func (r *responseRecorder) WriteHeader(code int) {
 	if r.wroteHeader {
+		return
+	}
+	if code >= 100 && code < 200 && code != http.StatusSwitchingProtocols {
+		r.ResponseWriter.WriteHeader(code)
 		return
 	}
 	r.status = code

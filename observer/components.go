@@ -29,6 +29,7 @@ const (
 
 	drawerComponentID = "stack-drawer"
 	noticeTopic       = "observer-notice"
+	maxSocketRows     = 200
 )
 
 var observerFuncs = template.FuncMap{
@@ -155,6 +156,8 @@ type viewData struct {
 	TotalBroadcasts uint64
 	TotalOverflows  uint64
 	SocketRows      []socketRow
+	SocketMatched   int
+	SocketOmitted   int
 
 	// Goroutines tab.
 	TotalGoroutines int
@@ -229,6 +232,13 @@ func (s dashboardState) toValues() url.Values {
 }
 
 func (s dashboardState) tabURL(tab string) string {
+	if tab == s.Tab {
+		// Clicking the active tab keeps its filters.
+		if q := s.toValues().Encode(); q != "" {
+			return "?" + q
+		}
+		return "?tab=" + tab
+	}
 	v := url.Values{}
 	if tab != tabOverview {
 		v.Set("tab", tab)
@@ -250,6 +260,18 @@ func (s dashboardState) GroupURL(groupID string) string {
 }
 
 func (d *Dashboard) newRootComponent() (*page.Component[dashboardState], error) {
+	rateChanged := make(chan int, 1)
+	notifyRate := func(ms int) {
+		select {
+		case <-rateChanged:
+		default:
+		}
+		select {
+		case rateChanged <- ms:
+		default:
+		}
+	}
+
 	syncDrawer := func(ctx context.Context, c *page.Context[dashboardState]) error {
 		st := c.State()
 		if st.Tab != tabGoroutines || st.GroupID == "" {
@@ -301,25 +323,25 @@ func (d *Dashboard) newRootComponent() (*page.Component[dashboardState], error) 
 		page.WithMount(func(_ context.Context, c *page.Context[dashboardState]) (dashboardState, error) {
 			st := c.State().normalized()
 			if c.Connected() {
+				curRate := st.RateMs
 				c.Go(func(gctx context.Context) {
-					ticker := time.NewTicker(250 * time.Millisecond)
+					ticker := time.NewTicker(time.Duration(curRate) * time.Millisecond)
 					defer ticker.Stop()
-					lastTick := time.Now()
 					for {
 						select {
 						case <-gctx.Done():
 							return
-						case now := <-ticker.C:
-							cur := c.State().normalized()
-							if cur.Paused {
+						case nextRate := <-rateChanged:
+							if nextRate > 0 && nextRate != curRate {
+								curRate = nextRate
+								ticker.Reset(time.Duration(curRate) * time.Millisecond)
+							}
+						case <-ticker.C:
+							if c.State().normalized().Paused {
 								continue
 							}
-							interval := time.Duration(cur.RateMs) * time.Millisecond
-							if now.Sub(lastTick) >= interval {
-								lastTick = now
-								if err := c.Self(gctx, "tick", struct{}{}); err != nil {
-									return
-								}
+							if err := c.Self(gctx, "tick", struct{}{}); err != nil {
+								return
 							}
 						}
 					}
@@ -328,6 +350,7 @@ func (d *Dashboard) newRootComponent() (*page.Component[dashboardState], error) 
 			return st, nil
 		}),
 		page.WithParams(func(ctx context.Context, c *page.Context[dashboardState], p live.Params) error {
+			prevRate := c.State().normalized().RateMs
 			c.Update(func(s *dashboardState) {
 				s.Tab = p.String("tab")
 				s.Query = p.String("q")
@@ -340,6 +363,9 @@ func (d *Dashboard) newRootComponent() (*page.Component[dashboardState], error) 
 				}
 				*s = s.normalized()
 			})
+			if nextRate := c.State().RateMs; nextRate != prevRate {
+				notifyRate(nextRate)
+			}
 			return syncDrawer(ctx, c)
 		}),
 		page.WithSelf("tick", func(ctx context.Context, c *page.Context[dashboardState], _ any) error {
@@ -374,6 +400,7 @@ func (d *Dashboard) newRootComponent() (*page.Component[dashboardState], error) 
 			return nil
 		}),
 		page.WithEvent("filter", func(ctx context.Context, c *page.Context[dashboardState], p live.Params) error {
+			prevRate := c.State().normalized().RateMs
 			c.Update(func(s *dashboardState) {
 				if q, ok := p["q"]; ok {
 					s.Query = fmt.Sprint(q)
@@ -394,8 +421,11 @@ func (d *Dashboard) newRootComponent() (*page.Component[dashboardState], error) 
 				}
 				*s = s.normalized()
 			})
-			if sock := c.Socket(); sock != nil {
-				sock.PatchURL(c.State().toValues())
+			if nextRate := c.State().RateMs; nextRate != prevRate {
+				notifyRate(nextRate)
+			}
+			if sock := c.Socket(); sock != nil && sock.Connected() {
+				_ = sock.Send("replace-url", c.State().toValues().Encode())
 			}
 			return syncDrawer(ctx, c)
 		}),
@@ -442,8 +472,8 @@ func (d *Dashboard) newRootComponent() (*page.Component[dashboardState], error) 
 				}
 				return nil
 			}
-			// Run DeleteSocket asynchronously so a slow target handler never blocks the observer actor.
-			go eng.DeleteSocket(target)
+			// Run DisconnectSocket asynchronously so a slow target handler never blocks the observer actor.
+			go eng.DisconnectSocket(target)
 			_ = c.Broadcast(noticeTopic, noticePayload{
 				Kind:    "warn",
 				Message: fmt.Sprintf("Disconnected socket %s on %s", id, engName),
@@ -572,6 +602,10 @@ func (d *Dashboard) buildViewData(rc page.RenderContext[dashboardState]) (viewDa
 					!strings.Contains(strings.ToLower(entry.name), q) {
 					continue
 				}
+				vd.SocketMatched++
+				if len(vd.SocketRows) >= maxSocketRows {
+					continue
+				}
 				mbPct := 0
 				if s.MailboxLimit > 0 {
 					mbPct = min(100, (s.MailboxLen*100)/s.MailboxLimit)
@@ -598,6 +632,7 @@ func (d *Dashboard) buildViewData(rc page.RenderContext[dashboardState]) (viewDa
 			}
 		}
 	}
+	vd.SocketOmitted = vd.SocketMatched - len(vd.SocketRows)
 
 	if st.Tab == tabGoroutines {
 		groups, total := CollectGoroutines()

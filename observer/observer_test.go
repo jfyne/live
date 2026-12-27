@@ -3,11 +3,13 @@ package observer
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"html/template"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"runtime/pprof"
 	"strings"
 	"testing"
 	"time"
@@ -35,8 +37,8 @@ func TestLogBufferWrapAndFilter(t *testing.T) {
 	if all[0].Message != "fourth failure" || all[2].Message != "second" {
 		t.Fatalf("unexpected ring ordering: %+v", all)
 	}
-	if !strings.Contains(all[0].Attrs, "req.id=4") || !strings.Contains(all[0].Attrs, "svc=api") {
-		t.Fatalf("expected grouped attrs, got %q", all[0].Attrs)
+	if got, want := all[0].Attrs, "svc=api req.id=4"; got != want {
+		t.Fatalf("attrs = %q, want %q (attrs set before WithGroup stay ungrouped)", got, want)
 	}
 
 	warns := buf.Entries(slog.LevelWarn, "", 0)
@@ -95,6 +97,199 @@ func TestTrafficTrackerMiddlewareAndNormalization(t *testing.T) {
 	tt.Clear()
 	if got := tt.Snapshot(); got.TotalRequests != 0 || len(got.Recent) != 0 {
 		t.Fatalf("expected empty traffic snapshot after Clear, got %+v", got)
+	}
+}
+
+func TestLogBufferClipsLongEntries(t *testing.T) {
+	buf := NewLogBuffer(2)
+	long := strings.Repeat("x", 1<<20)
+	slog.New(buf.Wrap(nil)).With("a", long).Info(long, "b", long)
+	e := buf.Entries(slog.LevelDebug, "", 0)[0]
+	if len(e.Message) > maxLogMsgLen+8 || len(e.Attrs) > maxLogAttrsLen+8 {
+		t.Fatalf("entry not clipped: message=%d attrs=%d bytes", len(e.Message), len(e.Attrs))
+	}
+}
+
+func TestTrafficTrackerPreservesInformationalResponses(t *testing.T) {
+	tt := NewTrafficTracker(1)
+	srv := httptest.NewServer(tt.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusEarlyHints)
+		w.WriteHeader(http.StatusNotFound)
+	})))
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("GET: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("client status = %d, want 404", resp.StatusCode)
+	}
+	if got := tt.Snapshot().Recent[0].Status; got != http.StatusNotFound {
+		t.Fatalf("recorded status = %d, want 404", got)
+	}
+}
+
+func TestTrafficTrackerGroupsUnmatchedRequests(t *testing.T) {
+	tt := NewTrafficTracker(10)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /checkout/{slug}", func(http.ResponseWriter, *http.Request) {})
+	h := tt.Middleware(mux)
+	get := func(path string) {
+		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, path, nil))
+	}
+	for i := range 2 * maxDistinctRoutes {
+		get(fmt.Sprintf("/scan-%dx.php", i))
+	}
+	for i := range 5 {
+		get(fmt.Sprintf("/checkout/item-%d", i))
+	}
+	get("/" + strings.Repeat("z", 1<<16))
+
+	snap := tt.Snapshot()
+	counts := map[string]uint64{}
+	for _, r := range snap.Routes {
+		counts[r.Route] = r.Count
+	}
+	if len(counts) != 2 || counts["GET /checkout/{slug}"] != 5 || counts["(not found)"] != 2*maxDistinctRoutes+1 {
+		t.Fatalf("unexpected routes: %v", counts)
+	}
+	if got := len(snap.Recent[0].Path); got > maxPathLen+8 {
+		t.Fatalf("path not clipped: %d bytes", got)
+	}
+}
+
+func TestTrafficTrackerSlowRequestKeepsRate(t *testing.T) {
+	tt := NewTrafficTracker(10)
+	now := time.Now()
+	for range 100 {
+		tt.record(now, http.MethodGet, "/fast", http.StatusOK, 0, 0)
+	}
+	before := tt.Snapshot().ReqPerSec
+	// Started a full window ago, so its start second shares a bucket with now.
+	tt.record(now.Add(-rpsWindowSeconds*time.Second), http.MethodGet, "/slow", http.StatusOK, rpsWindowSeconds*time.Second, 0)
+	after := tt.Snapshot().ReqPerSec
+	if after <= before {
+		t.Fatalf("slow request must count when it completes: req/s went from %v to %v", before, after)
+	}
+	// A record from an older window must not reset the newer bucket.
+	tt.record(now.Add(-rpsWindowSeconds*time.Second), http.MethodGet, "/late", http.StatusOK, 0, 0)
+	if got := tt.Snapshot().ReqPerSec; got != after {
+		t.Fatalf("late record changed req/s from %v to %v", after, got)
+	}
+}
+
+func TestTrafficTrackerRecordsPanics(t *testing.T) {
+	tt := NewTrafficTracker(1)
+	h := tt.Middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic("boom") }))
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("middleware must not swallow the panic")
+			}
+		}()
+		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
+	}()
+	if snap := tt.Snapshot(); snap.TotalRequests != 1 || snap.TotalErrors != 1 || snap.Recent[0].Status != 500 {
+		t.Fatalf("panic not recorded as a 500: %+v", snap)
+	}
+}
+
+func TestCollectGoroutinesIgnoresLabels(t *testing.T) {
+	started, stop := make(chan struct{}), make(chan struct{})
+	defer close(stop)
+	go pprof.Do(context.Background(), pprof.Labels("tenant", "acme"), func(context.Context) {
+		labelledWorker(started, stop)
+	})
+	<-started
+
+	groups, _ := CollectGoroutines()
+	for _, g := range groups {
+		if strings.Contains(g.Stack, "labelledWorker") {
+			if !strings.HasSuffix(g.TopFunc, "labelledWorker") || g.TopFile == "" || strings.Contains(g.Stack, "acme") {
+				t.Fatalf("labels parsed as a frame: %+v", g)
+			}
+			return
+		}
+	}
+	t.Fatal("labelled goroutine not found")
+}
+
+func labelledWorker(started, stop chan struct{}) {
+	close(started)
+	<-stop
+}
+
+func TestSocketsTabCapsRows(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	engine := live.NewHttpHandler(ctx, live.NewHandler())
+	for i := range maxSocketRows + 5 {
+		engine.AddSocket(live.NewSocket(ctx, engine, live.SocketID(fmt.Sprintf("sock-%04d", i))))
+	}
+	dash, err := New(ctx, WithEngine("app", engine), WithIncludeSelf(false))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	get := func(query string) string {
+		rec := httptest.NewRecorder()
+		dash.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/"+query, nil))
+		return rec.Body.String()
+	}
+	body := get("?tab=sockets")
+	if got := strings.Count(body, `live-value-id="sock-`); got != maxSocketRows {
+		t.Fatalf("rendered %d rows, want %d", got, maxSocketRows)
+	}
+	if !strings.Contains(body, "5 more matching sockets hidden") {
+		t.Fatal("missing hidden sockets notice")
+	}
+	if body := get("?tab=sockets&q=sock-0204"); strings.Count(body, `live-value-id="sock-`) != 1 {
+		t.Fatal("filter must reach sockets beyond the row cap")
+	}
+	if body := get("?tab=goroutines"); !strings.Contains(body, "Goroutine Groups") || strings.Contains(body, "sockets hidden") {
+		t.Fatal("goroutines tab did not render cleanly")
+	}
+}
+
+func TestFilterReplacesURL(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	dash, err := New(ctx)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	srv := httptest.NewServer(dash)
+	defer srv.Close()
+	conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/?tab=sockets", nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "")
+	conn.SetReadLimit(-1)
+	wsWaitFor(t, ctx, conn, live.EventConnect)
+	wsWriteEvent(t, ctx, conn, live.Event{T: "observer--filter", ID: 1, Data: mustJSON(t, map[string]string{"q": "abc"})})
+
+	rCtx, stop := context.WithTimeout(ctx, 3*time.Second)
+	defer stop()
+	for {
+		_, data, err := conn.Read(rCtx)
+		if err != nil {
+			t.Fatalf("waiting for replace-url: %v", err)
+		}
+		var ev live.Event
+		if err := json.Unmarshal(data, &ev); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if ev.T == live.EventParams {
+			t.Fatal("filter must not push a history entry")
+		}
+		if ev.T == "replace-url" {
+			if got, want := string(ev.Data), `"q=abc\u0026tab=sockets"`; got != want {
+				t.Fatalf("replace-url = %s, want %s", got, want)
+			}
+			return
+		}
 	}
 }
 

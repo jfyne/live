@@ -35,5 +35,5 @@
 - **PubSub** (`pubsub.go`) - Pluggable broadcast mechanism for multi-instance deployments
 - **Uploads** (`upload.go`) - File upload handling with progress and validation
 - **Components** (`page/component.go`) - Reusable UI components with isolated state
-- **Introspection** (`stats.go`) - Lock-free `Engine.Snapshot()` and `Socket.Snapshot()` telemetry
+- **Introspection** (`stats.go`) - Read-only `Engine.Snapshot()` and `Socket.Snapshot()` telemetry safe to call from any goroutine, including inside event handlers
 - **Observer** (`observer/`) - Optional runtime & socket dashboard consuming `Engine.Snapshot()` and `Socket.Snapshot()`

@@ -30,7 +30,7 @@ cd examples && go mod tidy && go vet ./... && go build ./... && go test -race ./
 
 - **Per-socket actor model (`engine.go`, `socket.go`):** Socket state mutations and renders execute sequentially on the socket's actor goroutine. Do not mutate socket state concurrently from outside the actor or make an actor block waiting on its own mailbox.
 - **Drain on write failure:** Keep the bounded drain path when socket writes fail so already-queued events are not silently dropped during disconnect/teardown.
-- **Close codes:** Use `1001` for normal shutdown and deliberate `DeleteSocket`, `1008` for mailbox overflow or slow sockets, and `1011` for unexpected internal errors or panics.
+- **Close codes:** Use `1001` for normal shutdown and deliberate `DeleteSocket`, `1012` (`StatusServiceRestart`) for `Engine.DisconnectSocket` (deliberate kick allowing client auto-reconnect), `1008` for mailbox overflow or slow sockets, and `1011` for unexpected internal errors or panics.
 - **API compatibility:** Prefer the typed `live.View[S]` and `page.Component[S]` APIs for new examples/features while keeping the classic `live.Handler` API backwards compatible.
 
 ### Go Conventions

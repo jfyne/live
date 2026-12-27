@@ -196,3 +196,48 @@ func readUntilType(t *testing.T, ctx context.Context, conn *websocket.Conn, want
 		}
 	}
 }
+
+func TestDisconnectSocketLetsClientReconnect(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h := NewHandler(
+		WithTemplateRenderer(template.Must(template.New("kick").Parse(`<div>{{.Assigns}}</div>`))),
+	)
+	h.MountHandler = func(context.Context, *Socket) (any, error) { return "ok", nil }
+	e := NewHttpHandler(ctx, h)
+	e.DisconnectSocket(nil)
+	srv := httptest.NewServer(e)
+	defer srv.Close()
+
+	for name, tc := range map[string]struct {
+		drop func(*Socket)
+		want websocket.StatusCode
+	}{
+		"DisconnectSocket": {e.DisconnectSocket, websocket.StatusServiceRestart},
+		"DeleteSocket":     {e.DeleteSocket, websocket.StatusGoingAway},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rCtx, stop := context.WithTimeout(ctx, 5*time.Second)
+			defer stop()
+			conn, _, err := websocket.Dial(rCtx, "ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+			if err != nil {
+				t.Fatalf("dial: %v", err)
+			}
+			defer conn.CloseNow()
+			if _, _, err := conn.Read(rCtx); err != nil {
+				t.Fatalf("read connect: %v", err)
+			}
+			sock, err := e.GetSocket(e.Snapshot().Sockets[0].ID)
+			if err != nil {
+				t.Fatalf("GetSocket: %v", err)
+			}
+			go tc.drop(sock)
+			for err == nil {
+				_, _, err = conn.Read(rCtx)
+			}
+			if got := websocket.CloseStatus(err); got != tc.want {
+				t.Fatalf("close status = %d, want %d (%v)", got, tc.want, err)
+			}
+		})
+	}
+}

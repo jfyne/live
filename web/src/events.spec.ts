@@ -3,6 +3,7 @@ import { after, beforeEach, test } from "node:test";
 import { EventDispatch, LiveEvent } from "./event.ts";
 import { Events, type EventsTransport } from "./events.ts";
 import { Live } from "./live.ts";
+import type { Uploader } from "./upload.ts";
 import { setupDOM, teardownDOM } from "./test-dom.ts";
 
 beforeEach(() => {
@@ -27,7 +28,6 @@ function makeTransport(connected = true): {
             tracked.push({ ev, el });
             return true;
         },
-        url: (protocol) => `${protocol}//localhost/upload`,
     };
     return { transport, sent, tracked };
 }
@@ -263,8 +263,7 @@ test("live-change handles internal inputs, external form attr, and debounce", (t
     abort.abort();
 });
 
-test("live-submit runs before hook clears input and uploads files via fetch with loading state", async (t) => {
-    const errSpy = t.mock.method(console, "error", () => {});
+test("live-submit runs before hook clears input", () => {
     const { transport, tracked } = makeTransport();
     const abort = new AbortController();
     const dispatch = new EventDispatch();
@@ -289,53 +288,6 @@ test("live-submit runs before hook clears input and uploads files via fetch with
     assert.deepEqual(tracked[0].ev.data, { extra: "1", title: "hello" });
     assert.equal(msg.value, "");
     form.dispatchEvent(new Event("ack"));
-
-    // File upload success via fetch sets loading class immediately and sends event after resolve.
-    tracked.length = 0;
-    const origFetch = globalThis.fetch;
-    const origFD = globalThis.FormData;
-    let resolveFetch!: (res: Response) => void;
-    const file = new File(["data"], "pic.png", { type: "image/png" });
-    (globalThis as Record<string, unknown>).FormData = class {
-        forEach(cb: (v: FormDataEntryValue, k: string) => void): void {
-            cb(file, "photos");
-        }
-        *values(): IterableIterator<FormDataEntryValue> {
-            yield file;
-        }
-    };
-    const fetchMock = t.mock.fn(
-        () =>
-            new Promise<Response>((resolve) => {
-                resolveFetch = resolve;
-            }),
-    );
-    (globalThis as Record<string, unknown>).fetch = fetchMock;
-
-    try {
-        form.dispatchEvent(new Event("submit", { cancelable: true, bubbles: true }));
-        assert.equal(fetchMock.mock.calls.length, 1);
-        assert.equal(form.classList.contains("live-submit-loading"), true);
-        assert.equal(tracked.length, 0);
-        resolveFetch({ ok: true, status: 200, statusText: "OK" } as Response);
-        await new Promise((r) => setTimeout(r, 0));
-        assert.equal(tracked.length, 1);
-
-        // Non-OK fetch clears loading class and logs without sending submit event.
-        tracked.length = 0;
-        form.dispatchEvent(new Event("ack"));
-        form.dispatchEvent(new Event("submit", { cancelable: true, bubbles: true }));
-        resolveFetch({ ok: false, status: 500, statusText: "Boom" } as Response);
-        await new Promise((r) => setTimeout(r, 0));
-        assert.equal(tracked.length, 0);
-        assert.equal(form.classList.contains("live-submit-loading"), false);
-        const uploadErrs = errSpy.mock.calls.filter((c) => c.arguments[0] === "file upload failed");
-        assert.equal(uploadErrs.length, 1);
-        assert.equal(uploadErrs[0].arguments[1], 500);
-    } finally {
-        globalThis.fetch = origFetch;
-        globalThis.FormData = origFD;
-    }
 
     events.destroy();
     abort.abort();
@@ -476,4 +428,278 @@ test("live-change fires even when an ancestor wrapper stops input propagation", 
 
     events.destroy();
     abort.abort();
+});
+
+// fakeFormData makes every form hold the given entries, as happy-dom cannot
+// select files in an input.
+function fakeFormData(
+    t: { after(fn: () => void): void },
+    entries: Array<[string, FormDataEntryValue]>,
+): void {
+    const origFD = globalThis.FormData;
+    (globalThis as Record<string, unknown>).FormData = class {
+        forEach(cb: (v: FormDataEntryValue, k: string) => void): void {
+            for (const [k, v] of entries) {
+                cb(v, k);
+            }
+        }
+        *values(): IterableIterator<FormDataEntryValue> {
+            for (const [, v] of entries) {
+                yield v;
+            }
+        }
+    };
+    t.after(() => {
+        globalThis.FormData = origFD;
+    });
+}
+
+async function flush(): Promise<void> {
+    for (let i = 0; i < 20; i++) {
+        await new Promise((r) => setTimeout(r, 0));
+    }
+}
+
+function mockUploader(status: string): {
+    uploader: Uploader;
+    calls: Array<Array<{ field: string; file: File }>>;
+    settle: { resolve: () => void; reject: (err: Error) => void };
+} {
+    const calls: Array<Array<{ field: string; file: File }>> = [];
+    const out = {
+        calls,
+        settle: { resolve: () => {}, reject: () => {} },
+        uploader: undefined as unknown as Uploader,
+    };
+    out.uploader = {
+        status: () => status,
+        upload: (files: Array<{ field: string; file: File }>, signal?: AbortSignal) => {
+            assert.ok(signal instanceof AbortSignal);
+            calls.push(files);
+            return new Promise<void>((resolve, reject) => {
+                out.settle = { resolve, reject };
+            });
+        },
+    } as unknown as Uploader;
+    return out;
+}
+
+test("live-submit uploads files before sending submit with the values from submit time, and ignores a second submit", async (t) => {
+    const errSpy = t.mock.method(console, "error", () => {});
+    const { transport, tracked } = makeTransport();
+    const abort = new AbortController();
+    t.after(() => abort.abort());
+    const file = new File(["data"], "pic.png", { type: "image/png" });
+    const m = mockUploader("ready");
+    const fetchMock = t.mock.fn();
+    const origFetch = globalThis.fetch;
+    (globalThis as Record<string, unknown>).fetch = fetchMock;
+    t.after(() => {
+        globalThis.fetch = origFetch;
+    });
+    const entries: Array<[string, FormDataEntryValue]> = [
+        ["title", "hello"],
+        ["photos", file],
+    ];
+    fakeFormData(t, entries);
+    const events = new Events(
+        transport,
+        new EventDispatch(),
+        abort.signal,
+        () => false,
+        m.uploader,
+    );
+    t.after(() => events.destroy());
+    document.body.innerHTML = `<form id="f" live-submit="save"><input name="title"><input type="file" name="photos"></form>`;
+    events.init();
+    const form = document.getElementById("f") as HTMLFormElement;
+
+    form.dispatchEvent(new Event("submit", { cancelable: true, bubbles: true }));
+    assert.equal(m.calls.length, 1);
+    assert.deepEqual(m.calls[0], [{ field: "photos", file }]);
+    assert.equal(form.classList.contains("live-submit-loading"), true);
+    assert.equal(tracked.length, 0);
+    // A hook clears the form after submit; the values sent are those of submit time.
+    entries[0] = ["title", ""];
+
+    // A second submit while the files upload is ignored.
+    form.dispatchEvent(new Event("submit", { cancelable: true, bubbles: true }));
+    assert.equal(m.calls.length, 1);
+
+    m.settle.resolve();
+    await flush();
+    assert.equal(tracked.length, 1);
+    assert.equal(tracked[0].ev.typ, "save");
+    assert.equal((tracked[0].ev.data as { title: string }).title, "hello");
+    assert.equal(fetchMock.mock.calls.length, 0);
+    form.dispatchEvent(new Event("ack"));
+    assert.equal(form.classList.contains("live-submit-loading"), false);
+
+    // A failed upload clears the loading class, sends no submit and tells the page.
+    tracked.length = 0;
+    const failures: string[] = [];
+    document.addEventListener("live:uploaderror", (e) => {
+        failures.push((e as CustomEvent<{ error: string }>).detail.error);
+    });
+    form.dispatchEvent(new Event("submit", { cancelable: true, bubbles: true }));
+    assert.equal(m.calls.length, 2);
+    m.settle.reject(new Error("upload not accepted"));
+    await flush();
+    assert.equal(tracked.length, 0);
+    assert.equal(form.classList.contains("live-submit-loading"), false);
+    assert.deepEqual(failures, ["upload not accepted"]);
+    assert.equal(
+        errSpy.mock.calls.filter((c) => c.arguments[0] === "file upload failed").length,
+        1,
+    );
+
+    // It can be submitted again afterwards.
+    form.dispatchEvent(new Event("submit", { cancelable: true, bubbles: true }));
+    assert.equal(m.calls.length, 3);
+});
+
+test("a form replaced by a patch while its files upload stays guarded and gets the submit", async (t) => {
+    const { transport, tracked } = makeTransport();
+    const abort = new AbortController();
+    t.after(() => abort.abort());
+    const file = new File(["data"], "pic.png", { type: "image/png" });
+    const m = mockUploader("ready");
+    fakeFormData(t, [["photos", file]]);
+    const events = new Events(
+        transport,
+        new EventDispatch(),
+        abort.signal,
+        () => false,
+        m.uploader,
+    );
+    t.after(() => events.destroy());
+    document.body.innerHTML = `<form id="f" live-submit="save"><input type="file" name="photos"></form>`;
+    events.init();
+    const old = document.getElementById("f") as HTMLFormElement;
+    old.dispatchEvent(new Event("submit", { cancelable: true, bubbles: true }));
+    assert.equal(m.calls.length, 1);
+
+    // A progress render replaces the form.
+    document.body.innerHTML = `<form id="f" live-submit="save"><input type="file" name="photos"></form>`;
+    events.rewire();
+    const replaced = document.getElementById("f") as HTMLFormElement;
+    assert.notEqual(replaced, old);
+    assert.equal(replaced.classList.contains("live-submit-loading"), true);
+    replaced.dispatchEvent(new Event("submit", { cancelable: true, bubbles: true }));
+    assert.equal(m.calls.length, 1);
+    assert.equal(tracked.length, 0);
+
+    m.settle.resolve();
+    await flush();
+    assert.equal(tracked.length, 1);
+    assert.equal(tracked[0].el, replaced);
+});
+
+test("live-submit does not send files when the server cannot take them yet or at all", (t) => {
+    const errSpy = t.mock.method(console, "error", () => {});
+    const { transport, tracked } = makeTransport();
+    const file = new File(["data"], "pic.png", { type: "image/png" });
+    const fetchMock = t.mock.fn();
+    const origFetch = globalThis.fetch;
+    (globalThis as Record<string, unknown>).fetch = fetchMock;
+    t.after(() => {
+        globalThis.fetch = origFetch;
+    });
+    fakeFormData(t, [["photos", file]]);
+    document.body.innerHTML = `<form id="f" live-submit="save"><input type="file" name="photos"></form>`;
+    const failures: string[] = [];
+    document.addEventListener("live:uploaderror", (e) => {
+        failures.push((e as CustomEvent<{ error: string }>).detail.error);
+    });
+    const unsupported = mockUploader("unsupported");
+    const connecting = mockUploader("connecting");
+    for (const uploader of [unsupported.uploader, connecting.uploader, undefined]) {
+        const abort = new AbortController();
+        const events = new Events(
+            transport,
+            new EventDispatch(),
+            abort.signal,
+            () => false,
+            uploader,
+        );
+        events.init();
+        const form = document.getElementById("f") as HTMLFormElement;
+        form.dispatchEvent(new Event("submit", { cancelable: true, bubbles: true }));
+        assert.equal(form.classList.contains("live-submit-loading"), false);
+        events.destroy();
+        abort.abort();
+    }
+    assert.equal(unsupported.calls.length + connecting.calls.length, 0);
+    assert.equal(fetchMock.mock.calls.length, 0);
+    assert.equal(tracked.length, 0);
+    assert.deepEqual(failures, [
+        "server does not accept uploads over the websocket",
+        "connection not ready for upload",
+        "server does not accept uploads over the websocket",
+    ]);
+    assert.equal(
+        errSpy.mock.calls.filter((c) => c.arguments[0] === "file upload failed").length,
+        3,
+    );
+});
+
+test("Live uploads a form's files over its websocket, then submits; a lost connection clears the form", async (t) => {
+    t.mock.method(console, "error", () => {});
+    t.mock.method(console, "warn", () => {});
+    t.mock.method(console, "debug", () => {});
+    const prevWS = (globalThis as Record<string, unknown>).WebSocket;
+    MockWebSocket.instances = [];
+    (globalThis as Record<string, unknown>).WebSocket = MockWebSocket;
+    t.after(() => {
+        (globalThis as Record<string, unknown>).WebSocket = prevWS;
+    });
+    const file = new File(["data"], "pic.png", { type: "image/png" });
+    fakeFormData(t, [
+        ["title", "hi"],
+        ["photos", file],
+    ]);
+    document.body.setAttribute("live-rendered", "");
+    document.body.innerHTML = `<form id="f" live-submit="save"><input name="title"><input type="file" name="photos"></form>`;
+    const live = new Live();
+    live.init();
+    t.after(() => live.destroy());
+    const ws = MockWebSocket.instances[0];
+    const message = (typ: string, data: unknown): void => {
+        ws.emit("message", { data: new LiveEvent(typ, data).serialize() });
+    };
+    ws.emit("open", {});
+    message("connect", { id: "x", uploads: { chunk: 1024 } });
+
+    const form = document.getElementById("f") as HTMLFormElement;
+    form.dispatchEvent(new Event("submit", { cancelable: true, bubbles: true }));
+    const start = JSON.parse(ws.sent[ws.sent.length - 1]) as {
+        t: string;
+        d: { op: string; files: Array<{ ref: number; field: string }> };
+    };
+    assert.equal(start.t, "live:upload");
+    assert.equal(start.d.op, "start");
+    const ref = start.d.files[0].ref;
+    await flush();
+    const frame = ws.sent[ws.sent.length - 1] as unknown as Uint8Array;
+    assert.ok(frame instanceof Uint8Array);
+    assert.equal(new DataView(frame.buffer, frame.byteOffset).getUint32(0), ref);
+    assert.equal(new TextDecoder().decode(frame.slice(4)), "data");
+
+    message("live:upload", { ref, bytes: 4, done: true });
+    await flush();
+    const submit = JSON.parse(ws.sent[ws.sent.length - 1]) as { t: string; d: { title: string } };
+    assert.equal(submit.t, "save");
+    assert.equal(submit.d.title, "hi");
+    form.dispatchEvent(new Event("ack"));
+
+    // A lost connection fails the next upload and clears the form.
+    form.dispatchEvent(new Event("submit", { cancelable: true, bubbles: true }));
+    assert.equal(form.classList.contains("live-submit-loading"), true);
+    const sentBefore = ws.sent.length;
+    ws.emit("close", { code: 1006, reason: "" });
+    await flush();
+    assert.equal(form.classList.contains("live-submit-loading"), false);
+    assert.ok(
+        ws.sent.slice(sentBefore).every((m) => typeof m !== "string" || !m.includes('"save"')),
+    );
 });

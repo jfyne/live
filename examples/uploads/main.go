@@ -93,8 +93,10 @@ func newHandler(staticPath string) (*live.Handler, error) {
 		return nil
 	})
 
-	// On form save, the client posts the files first and then sends this event.
-	// ConsumeUploads moves the staged files into staticPath safely.
+	// On form save, the client uploads the files over the websocket first and
+	// then sends this event. ConsumeUploads hands over each staged file, which
+	// is copied into staticPath under a safe name. The staged file is removed
+	// once the callback returns.
 	v.HandleEvent(save, func(_ context.Context, s *live.SocketOf[model], _ live.Params) error {
 		root, err := os.OpenRoot(staticPath)
 		if err != nil {
@@ -113,10 +115,7 @@ func newHandler(staticPath string) (*live.Handler, error) {
 			if err != nil {
 				return err
 			}
-			defer func() {
-				file.Close()
-				os.Remove(file.Name())
-			}()
+			defer file.Close()
 
 			dst, err := root.Create(name)
 			if err != nil {
@@ -157,7 +156,7 @@ func newMux(ctx context.Context, staticPath string) (http.Handler, error) {
 	mux.Handle("/", live.NewHttpHandler(
 		ctx,
 		h,
-		// Only allow a total of 10MBs to be uploaded.
+		// Allow at most 10MB staged per socket at once.
 		live.WithMaxUploadSize(10*1024*1024),
 	))
 	fs := http.FileServer(http.Dir(staticPath))

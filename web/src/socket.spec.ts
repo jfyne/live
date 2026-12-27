@@ -392,3 +392,44 @@ test("pagehide cleanly closes socket and pageshow reconnects including BFCache r
     assert.equal(fifth.closed.length, 1);
     assert.deepEqual(fifth.closed[0], { code: 1000, reason: "destroyed" });
 });
+
+test("reads the upload chunk size, routes upload replies and reports a lost connection", () => {
+    const upload: LiveEvent[] = [];
+    const other: LiveEvent[] = [];
+    let lost = 0;
+    const socket = new Socket({
+        onUpload: (ev) => upload.push(ev),
+        onEvent: (ev) => other.push(ev),
+        onConnectionLost: () => {
+            lost++;
+        },
+    });
+    socket.dial();
+    const conn = FakeWebSocket.last;
+    assert.equal(socket.uploadChunkSize(), undefined);
+    assert.equal(socket.sendBinary(new Uint8Array(4)), false);
+
+    // Open, but the server has not said whether it takes uploads yet.
+    conn.emit("open", {});
+    assert.equal(socket.uploadChunkSize(), undefined);
+    conn.message("connect", { id: "x", uploads: { chunk: 32764 } });
+    assert.equal(socket.uploadChunkSize(), 32764);
+    assert.equal(socket.sendBinary(new Uint8Array(4)), true);
+
+    conn.message("live:upload", { ref: 1, bytes: 4 });
+    assert.equal(upload.length, 1);
+    assert.equal(other.length, 0);
+
+    const lostBefore = lost;
+    conn.emit("close", { code: 1006, reason: "" });
+    assert.equal(lost, lostBefore + 1);
+    assert.equal(socket.sendBinary(new Uint8Array(4)), false);
+    assert.equal(socket.uploadChunkSize(), undefined);
+
+    // A server without websocket uploads.
+    socket.dial();
+    FakeWebSocket.last.emit("open", {});
+    FakeWebSocket.last.message("connect", { id: "x" });
+    assert.equal(socket.uploadChunkSize(), 0);
+    socket.close();
+});

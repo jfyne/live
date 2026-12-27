@@ -8,6 +8,8 @@ export const EventBeforeDestroy = "live:beforedestroy";
 export const EventDestroyed = "live:destroyed";
 export const EventDisconnected = "live:disconnected";
 export const EventReconnected = "live:reconnected";
+/** Dispatched on a form, bubbling, when its files could not be uploaded. */
+export const EventUploadError = "live:uploaderror";
 
 export const ClassConnected = "live-connected";
 export const ClassDisconnected = "live-disconnected";

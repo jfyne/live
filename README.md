@@ -532,27 +532,147 @@ usage.
 
 ## Uploads
 
-Live supports interactive file uploads with progress indication. See the [uploads example](https://github.com/jfyne/live/tree/master/examples/uploads)
+Live supports interactive file uploads with progress indication. Files travel over the page's own websocket, so
+uploads need no extra endpoint, reach the node that holds the socket in a multi-instance deployment, and are
+checked as they arrive. See the [uploads example](https://github.com/jfyne/live/tree/master/examples/uploads)
 for usage.
+
+```go
+s.AllowUploads(&live.UploadConfig{
+    Name:     "photos",           // the file input's name
+    MaxFiles: 3,                  // files per submit
+    MaxSize:  10 * 1024 * 1024,   // bytes per file
+    Accept:   []string{"image/*"}, // checked against the file's content
+})
+```
 
 ### Features
 
 Accept specification - Define accepted file types, max number of entries, max file size, etc. When the client
-selects file(s), the file metadata can be validated with a helper function.
+selects file(s), the file metadata can be validated with a helper function. `Accept` takes media types such as
+`image/png`, wildcards such as `image/*`, or `*/*`, ignoring parameters. Received files are checked against the type
+detected from their content with `http.DetectContentType`; set `UploadConfig.DetectContentType` to recognise types it
+cannot tell apart (office documents, CSV).
 
 Reactive entries - Uploads are populated in the `.Uploads` template context. Entries automatically respond
 to progress and errors.
+
+Limits - `MaxFiles` and `MaxSize` apply per config, and the engine's `MaxUploadSize` (`live.WithMaxUploadSize`,
+100MB by default) caps everything one socket has staged at once. Files are sent in chunks that fit the websocket's
+`MaxMessageSize`, with a bounded number of unacknowledged chunks, so neither side buffers a whole file in memory.
 
 ### Entry validation
 
 File selection triggers the usual form change event and there is a helper function to validate the uploads.
 Use `live.ValidateUploads` to validate the incoming files. Any validation errors will be available in the `.Uploads`
-context in the template.
+context in the template. A validation that runs while files are uploading keeps the uploads the form still lists.
 
 ### Consume the uploads
 
-When a form is submitted files will first be uploaded to a staging area, then the submit event is triggered. Within the event
-handler use the `live.ConsumeUploads` helper function to then move the uploaded files to where you need them.
+When a form is submitted its files are first uploaded to the engine's upload store, then the submit event is
+triggered. Within the event handler use the `live.ConsumeUploads` helper function to then move the uploaded files to
+where you need them. The handler only sees files that arrived completely and passed validation; the errors of the
+rest are returned. `Upload.File()` opens a file for reading (`Upload.Open(ctx)` to pass a context). A file is removed from the store once its handler
+returns, so copy it, move it (with the default store, `os.Rename` its `Upload.Key()`, which is its path), or call
+`Upload.Keep()` to leave it where it is. `Upload.Name` is the client's filename with any directories and control
+characters removed: choose your own name when storing a file.
+
+Files that are never consumed are removed when they are replaced, when a validation no longer lists them, and when
+the socket disconnects.
+
+### Storage
+
+By default files are written to the local disk, in `live.WithUploadStagingLocation` (the OS temp directory by
+default), named `live-upload-*`. To write them somewhere else, such as cloud storage, implement `live.UploadStore`
+and pass it to `live.WithUploadStore`:
+
+```go
+type UploadStore interface {
+    Create(ctx context.Context, info UploadInfo) (UploadWriter, error)
+    Open(ctx context.Context, key string) (io.ReadCloser, error)
+    Remove(ctx context.Context, key string) error // a missing key is not an error
+}
+
+type UploadWriter interface {
+    io.Writer
+    Commit(ctx context.Context) (key string, err error) // after the last byte
+    Abort(ctx context.Context) error                    // discard the file
+}
+```
+
+`Create` is only called once a file's content type has been checked against `Accept`, so refused content never
+reaches the store, and `UploadInfo` carries the detected type. Its context ends when the file is complete or
+discarded, or the client disconnects, and `Write` must return when it does, so a stalled write never holds up a
+handler or the socket's teardown. `Abort` and `Remove` run synchronously when files are discarded, so keep them
+quick. A failed `Remove` is logged and not retried: give a remote store's staging area a lifecycle rule that deletes
+old files. A store backed by Google Cloud Storage, for example (a sketch, not compiled here):
+
+```go
+type gcsStore struct{ bucket *storage.BucketHandle }
+
+func (s gcsStore) Create(ctx context.Context, info live.UploadInfo) (live.UploadWriter, error) {
+    key := "staging/" + rand.Text()
+    w := s.bucket.Object(key).NewWriter(ctx) // cancelling ctx abandons the upload
+    w.ContentType = info.Type
+    return &gcsWriter{w: w, key: key}, nil
+}
+
+func (s gcsStore) Open(ctx context.Context, key string) (io.ReadCloser, error) {
+    return s.bucket.Object(key).NewReader(ctx)
+}
+
+func (s gcsStore) Remove(ctx context.Context, key string) error {
+    if err := s.bucket.Object(key).Delete(ctx); err != nil && !errors.Is(err, storage.ErrObjectNotExist) {
+        return err
+    }
+    return nil
+}
+
+type gcsWriter struct {
+    w   *storage.Writer
+    key string
+}
+
+func (g *gcsWriter) Write(p []byte) (int, error)            { return g.w.Write(p) }
+func (g *gcsWriter) Commit(context.Context) (string, error) { return g.key, g.w.Close() }
+func (g *gcsWriter) Abort(context.Context) error            { return nil } // Create's ctx is already cancelled
+```
+
+Writes run on the socket's event processor, in order with its events, so a client uploads no faster than the store
+accepts its writes. Store errors are logged; the client is only told that the upload failed.
+
+### Errors on the client
+
+When an upload fails (a refused file, a lost connection, or a server that does not take uploads) the client sends
+no submit event, removes the form's `live-submit-loading` class, logs the error and dispatches a bubbling
+`live:uploaderror` event from the form with `detail.error`:
+
+```js
+document.addEventListener("live:uploaderror", (e) => alert(e.detail.error));
+```
+
+A second submit of a form while its files upload is ignored.
+
+### Protocol
+
+Files are only accepted over the websocket; the engine answers `POST` with `405 Method Not Allowed`. The Go engine
+and the `@jfyne/live` client must be upgraded together. For custom clients, the protocol is:
+
+1. The `connect` event carries `{"uploads":{"chunk":N}}` when the server takes uploads.
+2. The client sends `{"t":"live:upload","d":{"op":"start","files":[{"ref":1,"field":"photos","name":"a.png","size":1234,"type":"image/png"}]}}`.
+   `ref` is a non-zero `uint32` the client picks, unique among its uploads in flight. A `start` replaces earlier
+   entries of the fields it names. The server checks `MaxFiles`, `MaxSize`, `MaxUploadSize`, and `Accept` against
+   the claimed `type` when the config has no `DetectContentType`; it does not reply for a file it accepts, and
+   replies `{"ref":1,"error":"..."}` for a file it refuses.
+3. It sends each file as binary frames: the file's `ref` as a big-endian `uint32`, followed by at most `N` bytes.
+4. The server replies to every frame with `{"t":"live:upload","d":{"ref":1,"bytes":n}}`, where `n` is the total
+   received so far, adding `"done":true` to the reply for the frame that completes the file. An empty file is
+   `done` straight after `start`. Refused content gets `{"ref":1,"error":"..."}`.
+5. After every file is `done`, the client sends the form's submit event. `{"op":"cancel","refs":[1]}` abandons files,
+   finished ones included. The server also answers `{"ref":1,"error":"..."}` when it drops a file the client is
+   still sending, for example because a validation no longer lists it, or a frame arrives for a ref it does not know.
+
+`live:upload` is a reserved event name.
 
 ## Live Observer
 

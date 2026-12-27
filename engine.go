@@ -9,10 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
-	"mime/multipart"
 	"net/http"
-	"os"
-	"path/filepath"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -48,6 +45,8 @@ func WithSocketStateStore(sss SocketStateStore) EngineConfig {
 	}
 }
 
+// WithWebsocketMaxMessageSize sets the maximum size of websocket messages, see
+// Engine.MaxMessageSize. It also bounds the chunks files are uploaded in.
 func WithWebsocketMaxMessageSize(n int64) EngineConfig {
 	return func(e *Engine) error {
 		n = max(n, -1)
@@ -79,16 +78,25 @@ type Engine struct {
 	// IgnoreFaviconRequest setting to ignore requests for /favicon.ico.
 	IgnoreFaviconRequest bool
 
-	// MaxUploadSize the maximum upload size in bytes to allow. This defaults
-	// too 100MB.
+	// MaxUploadSize is the most bytes of files one socket may hold at once:
+	// those staged and not yet consumed, plus those being sent. It defaults to
+	// 100MB. Zero or less means no limit.
 	MaxUploadSize int64
 
-	// MaxMessageSize is the maximum size of websocket messages before they are rejected. Defaults to 32K (32768). Can be set to -1 to disable.
+	// MaxMessageSize is the maximum size of websocket messages before they are
+	// rejected. Defaults to 32K (32768). Can be set to -1 to disable. Uploaded
+	// files are sent in chunks of at most MaxMessageSize-4 bytes (64KB at
+	// most), so a value of 4 or less disables uploads.
 	MaxMessageSize int64
 
-	// UploadStagingLocation where uploads are stored before they are consumed. This defaults
-	// too the default OS temp directory.
+	// UploadStagingLocation is the directory of the default DiskUploadStore,
+	// where uploads are stored before they are consumed. It defaults to the
+	// OS temp directory, and is not used when UploadStore is set.
 	UploadStagingLocation string
+	// UploadStore holds uploaded files until they are consumed. It defaults
+	// to a DiskUploadStore in UploadStagingLocation. Set it to write files
+	// somewhere else, such as cloud storage.
+	UploadStore UploadStore
 
 	acceptOptions    *websocket.AcceptOptions
 	socketStateStore SocketStateStore
@@ -418,6 +426,7 @@ func (e *Engine) DeleteSocket(sock *Socket) {
 			e.Handler.runUnmount(sock)
 		})
 	}
+	sock.closeUploads()
 }
 
 func (e *Engine) deleteSocket(sock *Socket, release bool) bool {
@@ -559,7 +568,9 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !upgrade {
 		switch r.Method {
 		case http.MethodPost:
-			e.post(ctx, w, r)
+			// Files are uploaded over the websocket, not posted.
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
 		default:
 			e.get(ctx, w, r)
 		}
@@ -568,168 +579,6 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Upgrade to the websocket version.
 	e.serveWS(ctx, w, r)
-}
-
-// post handler.
-func (e *Engine) post(ctx context.Context, w http.ResponseWriter, r *http.Request) {
-	// Get socket.
-	sock, err := NewSocketFromRequest(ctx, e, r)
-	if err != nil {
-		e.Handler.ErrorHandler(ctx, err)
-		return
-	}
-
-	r.Body = http.MaxBytesReader(w, r.Body, e.MaxUploadSize)
-	if err := r.ParseMultipartForm(e.MaxUploadSize); err != nil {
-		e.Handler.ErrorHandler(ctx, fmt.Errorf("could not parse form for uploads: %w", err))
-		return
-	}
-
-	var uploadDir string
-	ensureUploadDir := func() (string, error) {
-		if uploadDir != "" {
-			return uploadDir, nil
-		}
-		var mkErr error
-		if e.UploadStagingLocation == "" {
-			uploadDir, mkErr = os.MkdirTemp("", "live-upload-*")
-		} else {
-			if mkErr = os.MkdirAll(e.UploadStagingLocation, 0o700); mkErr == nil {
-				uploadDir, mkErr = os.MkdirTemp(e.UploadStagingLocation, "live-upload-*")
-			}
-		}
-		if mkErr != nil {
-			return "", fmt.Errorf("%s upload dir creation failed: %w", sock.ID(), mkErr)
-		}
-		return uploadDir, nil
-	}
-
-	for _, config := range sock.UploadConfigs() {
-		files := r.MultipartForm.File[config.Name]
-		if len(files) == 0 {
-			continue
-		}
-		if config.MaxFiles > 0 && len(files) > config.MaxFiles {
-			sock.AssignUpload(config.Name, &Upload{Errors: []error{&UploadError{err: ErrUploadTooManyFiles}}})
-			if err := sock.Render(ctx); err != nil {
-				e.Handler.ErrorHandler(ctx, err)
-				return
-			}
-			continue
-		}
-		for _, fileHeader := range files {
-			dir, err := ensureUploadDir()
-			if err != nil {
-				e.Handler.ErrorHandler(ctx, err)
-				return
-			}
-			u := uploadFromFileHeader(fileHeader)
-			sock.AssignUpload(config.Name, u)
-			handleFileUpload(e, sock, config, u, dir, fileHeader)
-
-			if err := sock.Render(ctx); err != nil {
-				e.Handler.ErrorHandler(ctx, err)
-				return
-			}
-		}
-	}
-}
-
-func uploadFromFileHeader(fh *multipart.FileHeader) *Upload {
-	return &Upload{
-		Name: fh.Filename,
-		Size: fh.Size,
-	}
-}
-
-func handleFileUpload(h *Engine, sock *Socket, config *UploadConfig, u *Upload, uploadDir string, fileHeader *multipart.FileHeader) {
-	appendErr := func(err error) {
-		sock.uploadMu.Lock()
-		u.Errors = append(u.Errors, err)
-		sock.uploadMu.Unlock()
-	}
-
-	// Check file claims to be within the max size.
-	if config.MaxSize > 0 && fileHeader.Size > config.MaxSize {
-		appendErr(&UploadError{additional: fileHeader.Filename, err: ErrUploadTooLarge})
-		return
-	}
-
-	// Open the incoming file.
-	file, err := fileHeader.Open()
-	if err != nil {
-		appendErr(fmt.Errorf("could not open %s for upload: %w", fileHeader.Filename, err))
-		return
-	}
-	defer file.Close()
-
-	// Check the actual filetype.
-	buff := make([]byte, 512)
-	n, err := file.Read(buff)
-	if err != nil && !errors.Is(err, io.EOF) {
-		appendErr(fmt.Errorf("could not check %s for type: %w", fileHeader.Filename, err))
-		return
-	}
-	filetype := http.DetectContentType(buff[:n])
-	if len(config.Accept) > 0 && !slices.Contains(config.Accept, filetype) {
-		appendErr(&UploadError{additional: fileHeader.Filename, err: ErrUploadNotAccepted})
-		return
-	}
-	sock.uploadMu.Lock()
-	u.Type = filetype
-	sock.uploadMu.Unlock()
-
-	// Rewind to start of the file.
-	_, err = file.Seek(0, io.SeekStart)
-	if err != nil {
-		appendErr(fmt.Errorf("%s rewind error: %w", fileHeader.Filename, err))
-		return
-	}
-
-	f, err := os.CreateTemp(uploadDir, "upload-*"+filepath.Ext(fileHeader.Filename))
-	if err != nil {
-		appendErr(fmt.Errorf("%s upload file creation failed: %w", fileHeader.Filename, err))
-		return
-	}
-	tempPath := f.Name()
-	sock.uploadMu.Lock()
-	u.internalLocation = tempPath
-	u.Name = fileHeader.Filename
-	sock.uploadMu.Unlock()
-
-	var reader io.Reader = file
-	if config.MaxSize > 0 {
-		reader = io.LimitReader(file, config.MaxSize+1)
-	}
-	written, copyErr := io.Copy(f, io.TeeReader(reader, &UploadProgress{Upload: u, Engine: h, Socket: sock}))
-	closeErr := f.Close()
-	if copyErr != nil {
-		os.Remove(tempPath)
-		sock.uploadMu.Lock()
-		u.internalLocation = ""
-		sock.uploadMu.Unlock()
-		appendErr(fmt.Errorf("%s upload failed: %w", fileHeader.Filename, copyErr))
-		return
-	}
-	if config.MaxSize > 0 && written > config.MaxSize {
-		os.Remove(tempPath)
-		sock.uploadMu.Lock()
-		u.internalLocation = ""
-		sock.uploadMu.Unlock()
-		appendErr(&UploadError{additional: fileHeader.Filename, err: ErrUploadTooLarge})
-		return
-	}
-	if closeErr != nil {
-		os.Remove(tempPath)
-		sock.uploadMu.Lock()
-		u.internalLocation = ""
-		sock.uploadMu.Unlock()
-		appendErr(fmt.Errorf("%s upload close failed: %w", fileHeader.Filename, closeErr))
-		return
-	}
-	sock.uploadMu.Lock()
-	u.Size = written
-	sock.uploadMu.Unlock()
 }
 
 // get renderer.
@@ -886,6 +735,9 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 	if sock.canSync {
 		data.Page = string(page)
 	}
+	if chunk := e.uploadChunkSize(); chunk > 0 {
+		data.Uploads = &uploadConnectData{Chunk: chunk}
+	}
 	connected, err := json.Marshal(data)
 	if err != nil {
 		return fmt.Errorf("could not encode connect event: %w", err)
@@ -915,7 +767,12 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 
 	// Decouple websocket reading from actor execution so client disconnects are
 	// observed even if a handler blocks on the actor.
-	incoming := make(chan []byte, maxMessageBufferSize)
+	// Binary frames carry uploaded files, and stay in order with events.
+	type frame struct {
+		binary bool
+		data   []byte
+	}
+	incoming := make(chan frame, maxMessageBufferSize)
 	var closeIncomingOnce sync.Once
 	closeIncoming := func() {
 		closeIncomingOnce.Do(func() { close(incoming) })
@@ -926,6 +783,11 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 	// connection with EOF before Close runs.
 	readCtx, readCancel := context.WithCancel(context.Background())
 	defer readCancel()
+
+	// Upload store calls stop as soon as the client has gone: no submit can
+	// follow, so a slow store must not hold up the drain.
+	uploadCtx, uploadCancel := context.WithCancel(wsCtx)
+	defer uploadCancel()
 
 	sendInternalErr := func(err error) bool {
 		select {
@@ -950,19 +812,15 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 		for {
 			t, d, err := c.Read(readCtx)
 			if err != nil {
+				uploadCancel()
 				closeIncoming()
 				readClosed <- err
 				return
 			}
-			switch t {
-			case websocket.MessageText:
-				select {
-				case incoming <- d:
-				case <-wsCtx.Done():
-					return
-				}
-			case websocket.MessageBinary:
-				slog.Warn("binary messages unhandled")
+			select {
+			case incoming <- frame{binary: t == websocket.MessageBinary, data: d}:
+			case <-wsCtx.Done():
+				return
 			}
 		}
 	}()
@@ -976,20 +834,36 @@ func (e *Engine) _serveWS(ctx context.Context, r *http.Request, c *websocket.Con
 			return
 		}
 		for {
-			var d []byte
+			var f frame
 			var ok bool
 			select {
-			case d, ok = <-incoming:
+			case f, ok = <-incoming:
 				if !ok {
 					return
 				}
 			case <-wsCtx.Done():
 				return
 			}
+			if f.binary {
+				if err := e.handleUploadChunk(wsCtx, sock, f.data); err != nil {
+					if !e.uploadErr(err, sendEventErr, sendInternalErr) {
+						return
+					}
+				}
+				continue
+			}
 			var m Event
-			if err := json.Unmarshal(d, &m); err != nil {
+			if err := json.Unmarshal(f.data, &m); err != nil {
 				sendInternalErr(err)
 				return
+			}
+			if m.T == eventUpload {
+				if err := e.handleUploadControl(wsCtx, uploadCtx, sock, m); err != nil {
+					if !e.uploadErr(err, sendEventErr, sendInternalErr) {
+						return
+					}
+				}
+				continue
 			}
 			var evErr, renderErr error
 			doErr := sock.do(wsCtx, func(actorCtx context.Context) {

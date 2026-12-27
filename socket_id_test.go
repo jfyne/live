@@ -1,12 +1,10 @@
 package live
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
-	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -209,37 +207,20 @@ func TestUploadGoesToOwnSocket(t *testing.T) {
 		return nil, nil
 	}
 	e, url := newIDTestServer(t, h)
+	conns := map[string]*websocket.Conn{}
 	for _, id := range []string{"one", "two"} {
-		conn, _ := connectPage(t, url, "?"+cookieSocketID+"="+id, "")
-		for {
-			sock, err := e.GetSocket(SocketID(id))
-			if err == nil && len(sock.UploadConfigs()) == 1 {
-				break
-			}
-			time.Sleep(time.Millisecond)
-		}
-		go func() {
-			for {
-				if _, _, err := conn.Read(context.Background()); err != nil {
-					return
-				}
-			}
-		}()
+		// Both pages share a cookie naming the first one.
+		conns[id], _ = connectPage(t, url, "?"+cookieSocketID+"="+id, "one")
 	}
 
-	var body bytes.Buffer
-	form := multipart.NewWriter(&body)
-	f, _ := form.CreateFormFile("file", "a.txt")
-	fmt.Fprint(f, "hello")
-	form.Close()
-	req, _ := http.NewRequest(http.MethodPost, url+"?"+cookieSocketID+"=two", &body)
-	req.Header.Set("Content-Type", form.FormDataContentType())
-	req.Header.Set("Cookie", cookieSocketID+"=one")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
+	conn := conns["two"]
+	sendUploadControl(t, conn, uploadControl{Op: "start", Files: []uploadStartFile{
+		{Ref: 1, Field: "file", Name: "a.txt", Size: 5},
+	}})
+	sendChunk(t, conn, 1, []byte("hello"))
+	if r := readReply(t, conn, nil); !r.Done {
+		t.Fatalf("reply %+v, want done", r)
 	}
-	resp.Body.Close()
 
 	for id, want := range map[string]int{"one": 0, "two": 1} {
 		sock, err := e.GetSocket(SocketID(id))
@@ -249,5 +230,17 @@ func TestUploadGoesToOwnSocket(t *testing.T) {
 		if n := len(sock.Uploads()["file"]); n != want {
 			t.Errorf("socket %s has %d uploads, want %d", id, n, want)
 		}
+	}
+}
+
+func TestPostIsNotAllowed(t *testing.T) {
+	_, url := newIDTestServer(t, staticHandler())
+	resp, err := http.Post(url+"?"+cookieSocketID+"=one", "multipart/form-data; boundary=x", strings.NewReader("--x--"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusMethodNotAllowed || resp.Header.Get("Allow") != "GET, HEAD" {
+		t.Errorf("POST status = %d, Allow = %q, want 405 with GET, HEAD", resp.StatusCode, resp.Header.Get("Allow"))
 	}
 }

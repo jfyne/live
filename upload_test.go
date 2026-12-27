@@ -1,18 +1,10 @@
 package live
 
 import (
-	"bytes"
-	"context"
 	"errors"
-	"fmt"
 	"io"
-	"mime/multipart"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strings"
-	"sync"
 	"testing"
 )
 
@@ -37,55 +29,6 @@ func TestUploadErrorAndContext(t *testing.T) {
 	uc["b"] = []*Upload{{Errors: []error{ErrUploadTooLarge}}}
 	if !uc.HasErrors() {
 		t.Error("expected HasErrors() == true")
-	}
-}
-
-func TestUploadProgressWrite(t *testing.T) {
-	ctx := t.Context()
-
-	e := NewHttpHandler(ctx, staticHandler())
-	s := NewSocket(ctx, e, "u")
-
-	// Zero-size upload sets Progress = 1 without NaN/Inf.
-	uZero := &Upload{Name: "empty.txt", Size: 0}
-	pZero := &UploadProgress{Upload: uZero, Engine: e, Socket: s}
-	n, err := pZero.Write([]byte("abc"))
-	if err != nil || n != 3 {
-		t.Fatalf("Write = (%d, %v), want (3, nil)", n, err)
-	}
-	if uZero.Progress != 1 {
-		t.Errorf("Progress = %v, want 1", uZero.Progress)
-	}
-
-	// Normal progress and concurrent render under -race.
-	u := &Upload{Name: "big.txt", Size: 100}
-	s.AssignUpload("f", u)
-	p := &UploadProgress{Upload: u, Engine: e, Socket: s}
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		for range 20 {
-			_, _ = p.Write([]byte("12345"))
-		}
-	}()
-	go func() {
-		defer wg.Done()
-		for range 20 {
-			_ = s.Render(ctx)
-		}
-	}()
-	wg.Wait()
-	if u.Progress != 1 {
-		t.Errorf("final Progress = %v, want 1", u.Progress)
-	}
-
-	// Render error in UploadProgress is logged without returning error.
-	eErr := NewHttpHandler(ctx, NewHandler())
-	sErr := NewSocket(ctx, eErr, "ue")
-	pErr := &UploadProgress{Upload: &Upload{Size: 10}, Engine: eErr, Socket: sErr}
-	if _, err := pErr.Write([]byte("hi")); err != nil {
-		t.Errorf("unexpected error from Write: %v", err)
 	}
 }
 
@@ -158,14 +101,21 @@ func TestValidateAndConsumeUploads(t *testing.T) {
 		t.Errorf("expected empty errs, got %v", errs)
 	}
 
-	// ConsumeUploads invokes handler, collects errors, and clears uploads.
-	tmpFile := filepath.Join(t.TempDir(), "sample.txt")
-	if err := os.WriteFile(tmpFile, []byte("payload"), 0o600); err != nil {
-		t.Fatal(err)
+	// ConsumeUploads invokes handler for staged files, collects errors,
+	// removes staged files, and clears uploads.
+	tmpDir := t.TempDir()
+	tmpFile := filepath.Join(tmpDir, "sample.txt")
+	badFile := filepath.Join(tmpDir, "bad.txt")
+	for _, p := range []string{tmpFile, badFile} {
+		if err := os.WriteFile(p, []byte("payload"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	s.ClearUploads()
-	s.AssignUpload("photos", &Upload{Name: "ok.txt", internalLocation: tmpFile})
-	s.AssignUpload("photos", &Upload{Name: "bad.txt"})
+	s.AssignUpload("photos", &Upload{Name: "ok.txt", key: tmpFile, store: DiskUploadStore{}})
+	s.AssignUpload("photos", &Upload{Name: "bad.txt", key: badFile, store: DiskUploadStore{}})
+	s.AssignUpload("photos", &Upload{Name: "unstaged.txt"})
+	s.AssignUpload("photos", &Upload{Name: "invalid.txt", Errors: []error{ErrUploadTooLarge}})
 	var seen string
 	errs := ConsumeUploads(s, "photos", func(u *Upload) error {
 		if u.Name == "bad.txt" {
@@ -186,225 +136,15 @@ func TestValidateAndConsumeUploads(t *testing.T) {
 	if seen != "payload" {
 		t.Errorf("read %q, want payload", seen)
 	}
-	if len(errs) != 1 || errs[0].Error() != "consume failed" {
-		t.Errorf("errs = %v, want [consume failed]", errs)
+	if len(errs) != 3 || errs[0].Error() != "consume failed" || !errors.Is(errs[1], ErrUploadIncomplete) || !errors.Is(errs[2], ErrUploadTooLarge) {
+		t.Errorf("errs = %v, want [consume failed, incomplete, too large]", errs)
+	}
+	for _, p := range []string{tmpFile, badFile} {
+		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("staged file %s not removed after consume: %v", p, err)
+		}
 	}
 	if len(s.Uploads()["photos"]) != 0 {
 		t.Errorf("expected uploads cleared after consume, got %+v", s.Uploads()["photos"])
 	}
-}
-
-func makeMultipart(t *testing.T, field string, files []struct{ name, content string }) (*bytes.Buffer, string) {
-	t.Helper()
-	var buf bytes.Buffer
-	mw := multipart.NewWriter(&buf)
-	for _, f := range files {
-		fw, err := mw.CreateFormFile(field, f.name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := io.WriteString(fw, f.content); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := mw.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return &buf, mw.FormDataContentType()
-}
-
-func TestPostUploadsEndToEnd(t *testing.T) {
-	staging := t.TempDir()
-
-	newEngine := func(cfg *UploadConfig, maxUpload int64) (*Engine, context.CancelFunc) {
-		ctx, cancel := context.WithCancel(context.Background())
-		h := staticHandler()
-		h.MountHandler = func(context.Context, *Socket) (any, error) { return nil, nil }
-		e := NewHttpHandler(ctx, h, WithUploadStagingLocation(staging), WithMaxUploadSize(maxUpload))
-		return e, cancel
-	}
-
-	t.Run("missing socket id calls ErrorHandler", func(t *testing.T) {
-		e, cancel := newEngine(nil, 1024)
-		defer cancel()
-		body, ct := makeMultipart(t, "file", nil)
-		req := httptest.NewRequest(http.MethodPost, "/", body)
-		req.Header.Set("Content-Type", ct)
-		rr := httptest.NewRecorder()
-		e.ServeHTTP(rr, req)
-		if rr.Code != http.StatusInternalServerError {
-			t.Errorf("status = %d, want 500", rr.Code)
-		}
-	})
-
-	t.Run("exceeding MaxUploadSize calls ErrorHandler", func(t *testing.T) {
-		e, cancel := newEngine(nil, 10)
-		defer cancel()
-		body, ct := makeMultipart(t, "file", []struct{ name, content string }{{"big.txt", strings.Repeat("a", 512)}})
-		req := httptest.NewRequest(http.MethodPost, "/?_psid=s1", body)
-		req.Header.Set("Content-Type", ct)
-		rr := httptest.NewRecorder()
-		e.ServeHTTP(rr, req)
-		if rr.Code != http.StatusInternalServerError {
-			t.Errorf("status = %d, want 500", rr.Code)
-		}
-	})
-
-	t.Run("small text file, zero-byte file, and path traversal psid", func(t *testing.T) {
-		e, cancel := newEngine(nil, 10*1024)
-		defer cancel()
-		sock := NewSocket(t.Context(), e, "../../escape")
-		sock.AllowUploads(&UploadConfig{
-			Name:     "file",
-			MaxFiles: 2,
-			MaxSize:  1024,
-			Accept:   []string{"text/plain; charset=utf-8"},
-		})
-		e.AddSocket(sock)
-
-		body, ct := makeMultipart(t, "file", []struct{ name, content string }{
-			{"hello.txt", "hello"},
-			{"empty.txt", ""},
-		})
-		req := httptest.NewRequest(http.MethodPost, "/?_psid=../../escape", body)
-		req.Header.Set("Content-Type", ct)
-		rr := httptest.NewRecorder()
-		e.ServeHTTP(rr, req)
-		if rr.Code != http.StatusOK {
-			t.Fatalf("status = %d, body=%s", rr.Code, rr.Body.String())
-		}
-
-		ups := sock.Uploads()["file"]
-		if len(ups) != 2 {
-			t.Fatalf("got %d uploads, want 2", len(ups))
-		}
-		for _, u := range ups {
-			if len(u.Errors) != 0 {
-				t.Errorf("upload %s had unexpected errors: %v", u.Name, u.Errors)
-			}
-			rel, err := filepath.Rel(staging, u.internalLocation)
-			if err != nil || strings.HasPrefix(rel, "..") {
-				t.Errorf("upload path %q escaped staging %q", u.internalLocation, staging)
-			}
-		}
-		f, err := ups[0].File()
-		if err != nil {
-			t.Fatal(err)
-		}
-		data, _ := io.ReadAll(f)
-		f.Close()
-		if string(data) != "hello" {
-			t.Errorf("file content = %q, want hello", data)
-		}
-	})
-
-	t.Run("enforces MaxFiles, MaxSize, and Accept", func(t *testing.T) {
-		e, cancel := newEngine(nil, 10*1024)
-		defer cancel()
-		sock := NewSocket(t.Context(), e, "limits")
-		sock.AllowUploads(&UploadConfig{
-			Name:     "file",
-			MaxFiles: 1,
-			MaxSize:  4,
-			Accept:   []string{"image/png"},
-		})
-		e.AddSocket(sock)
-
-		// Too many files.
-		body, ct := makeMultipart(t, "file", []struct{ name, content string }{
-			{"a.png", "1"},
-			{"b.png", "2"},
-		})
-		req := httptest.NewRequest(http.MethodPost, "/?_psid=limits", body)
-		req.Header.Set("Content-Type", ct)
-		e.ServeHTTP(httptest.NewRecorder(), req)
-		ups := sock.Uploads()["file"]
-		if len(ups) != 1 || !errors.Is(ups[0].Errors[0], ErrUploadTooManyFiles) {
-			t.Errorf("expected ErrUploadTooManyFiles, got %+v", ups)
-		}
-
-		// Too large.
-		sock.ClearUploads()
-		body, ct = makeMultipart(t, "file", []struct{ name, content string }{{"big.txt", "12345"}})
-		req = httptest.NewRequest(http.MethodPost, "/?_psid=limits", body)
-		req.Header.Set("Content-Type", ct)
-		e.ServeHTTP(httptest.NewRecorder(), req)
-		ups = sock.Uploads()["file"]
-		if len(ups) != 1 || !errors.Is(ups[0].Errors[0], ErrUploadTooLarge) {
-			t.Errorf("expected ErrUploadTooLarge, got %+v", ups)
-		}
-
-		// Bad MIME type.
-		sock.ClearUploads()
-		body, ct = makeMultipart(t, "file", []struct{ name, content string }{{"bad.txt", "hi"}})
-		req = httptest.NewRequest(http.MethodPost, "/?_psid=limits", body)
-		req.Header.Set("Content-Type", ct)
-		e.ServeHTTP(httptest.NewRecorder(), req)
-		ups = sock.Uploads()["file"]
-		if len(ups) != 1 || !errors.Is(ups[0].Errors[0], ErrUploadNotAccepted) {
-			t.Errorf("expected ErrUploadNotAccepted, got %+v", ups)
-		}
-	})
-
-	t.Run("default staging dir and concurrent upload/render", func(t *testing.T) {
-		ctx := t.Context()
-		e := NewHttpHandler(ctx, staticHandler())
-		sock := NewSocket(ctx, e, "default-stage")
-		sock.AllowUploads(&UploadConfig{Name: "file", MaxFiles: 1, MaxSize: 1024})
-		e.AddSocket(sock)
-
-		var wg sync.WaitGroup
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			body, ct := makeMultipart(t, "file", []struct{ name, content string }{{"x.txt", "hello world"}})
-			req := httptest.NewRequest(http.MethodPost, "/?_psid=default-stage", body)
-			req.Header.Set("Content-Type", ct)
-			e.ServeHTTP(httptest.NewRecorder(), req)
-		}()
-		go func() {
-			defer wg.Done()
-			for range 10 {
-				_ = sock.Render(ctx)
-			}
-		}()
-		wg.Wait()
-
-		for _, u := range sock.Uploads()["file"] {
-			if u.internalLocation != "" {
-				os.RemoveAll(filepath.Dir(u.internalLocation))
-			}
-		}
-	})
-
-	t.Run("no files submitted skips staging dir creation", func(t *testing.T) {
-		ctx := t.Context()
-		badStage := filepath.Join(t.TempDir(), "file-not-dir")
-		if err := os.WriteFile(badStage, []byte("x"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		e := NewHttpHandler(ctx, staticHandler(), WithUploadStagingLocation(badStage))
-		sock := NewSocket(ctx, e, "nofiles")
-		sock.AllowUploads(&UploadConfig{Name: "file"})
-		e.AddSocket(sock)
-
-		body, ct := makeMultipart(t, "other", nil)
-		req := httptest.NewRequest(http.MethodPost, "/?_psid=nofiles", body)
-		req.Header.Set("Content-Type", ct)
-		rr := httptest.NewRecorder()
-		e.ServeHTTP(rr, req)
-		if rr.Code != http.StatusOK {
-			t.Errorf("status = %d, want 200", rr.Code)
-		}
-
-		// With a file, bad staging dir reports error via ErrorHandler.
-		body, ct = makeMultipart(t, "file", []struct{ name, content string }{{"a.txt", fmt.Sprint("x")}})
-		req = httptest.NewRequest(http.MethodPost, "/?_psid=nofiles", body)
-		req.Header.Set("Content-Type", ct)
-		rr = httptest.NewRecorder()
-		e.ServeHTTP(rr, req)
-		if rr.Code != http.StatusInternalServerError {
-			t.Errorf("status = %d, want 500", rr.Code)
-		}
-	})
 }

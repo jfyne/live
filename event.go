@@ -96,6 +96,8 @@ type connectData struct {
 	// Page is the HTML that the client is expected to be showing. It is empty
 	// when the server does not know.
 	Page string `json:"page,omitempty"`
+	// Uploads is set when the client can upload files over the websocket.
+	Uploads *uploadConnectData `json:"uploads,omitempty"`
 }
 
 type ErrorEvent struct {

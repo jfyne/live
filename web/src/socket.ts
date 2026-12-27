@@ -4,14 +4,24 @@ import { UpdateURLParams } from "./params.ts";
 const privateSocketID = "_psid";
 const socketIDAttribute = "live-socket-id";
 
+export interface ConnectData {
+    id?: string;
+    page?: string;
+    uploads?: { chunk?: number };
+}
+
 export interface SocketCallbacks {
-    onConnect?: (data: { id?: string; page?: string } | null | undefined, ev: LiveEvent) => void;
+    onConnect?: (data: ConnectData | null | undefined, ev: LiveEvent) => void;
     onPatch?: (ev: LiveEvent) => void;
     onParams?: (ev: LiveEvent) => void;
     onEvent?: (ev: LiveEvent) => void;
     onError?: (ev: LiveEvent) => void;
     onDisconnected?: () => void;
     onReconnected?: () => void;
+    /** A reply about a file being uploaded over the websocket. */
+    onUpload?: (ev: LiveEvent) => void;
+    /** The connection closed, was replaced, or the socket was closed. */
+    onConnectionLost?: () => void;
 }
 
 export interface SocketOptions {
@@ -41,6 +51,9 @@ export class Socket {
     private reconnectAttempt = 0;
     private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
     private stableTimer: ReturnType<typeof setTimeout> | undefined;
+    // Largest upload chunk the server accepts, 0 when it cannot, undefined
+    // until its connect event arrives on the current connection.
+    private uploadChunk: number | undefined;
     private readonly trackedEvents = new Map<number, { ev: LiveEvent; el: HTMLElement }>();
     private readonly callbacks: SocketCallbacks;
     private readonly baseDelayMs: number;
@@ -86,7 +99,7 @@ export class Socket {
                 this.stableTimer = undefined;
                 this.ready = false;
                 this.disconnectNotified = false;
-                this.flushTrackedEvents();
+                this.connectionLost();
                 if (this.conn !== null) {
                     const conn = this.conn;
                     this.conn = null;
@@ -178,7 +191,8 @@ export class Socket {
                 // Ignore close errors on already-closed sockets.
             }
         }
-        this.flushTrackedEvents();
+        this.ready = false;
+        this.connectionLost();
 
         this.id = this.getID();
         if (!this.idFromPage) {
@@ -198,7 +212,7 @@ export class Socket {
             this.ready = false;
             clearTimeout(this.stableTimer);
             this.stableTimer = undefined;
-            this.flushTrackedEvents();
+            this.connectionLost();
             console.warn(`WebSocket Disconnected code: ${ev.code}, reason: ${ev.reason}`);
             if (this.closed) {
                 return;
@@ -252,7 +266,12 @@ export class Socket {
             }
             switch (e.typ) {
                 case "connect": {
-                    const data = e.data as { id?: string; page?: string } | null | undefined;
+                    const data = e.data as ConnectData | null | undefined;
+                    const chunk = data?.uploads?.chunk;
+                    this.uploadChunk =
+                        typeof chunk === "number" && Number.isFinite(chunk) && chunk > 0
+                            ? Math.floor(chunk)
+                            : 0;
                     // The server gives us another ID if ours is in use.
                     if (this.idFromPage && data?.id) {
                         this.id = data.id;
@@ -281,6 +300,9 @@ export class Socket {
                 case "ack":
                     this.ack(e);
                     break;
+                case "live:upload":
+                    this.callbacks.onUpload?.(e);
+                    break;
                 case "err":
                     this.callbacks.onError?.(e);
                     this.callbacks.onEvent?.(e);
@@ -301,7 +323,7 @@ export class Socket {
         clearTimeout(this.stableTimer);
         this.stableTimer = undefined;
         this.ready = false;
-        this.flushTrackedEvents();
+        this.connectionLost();
         if (this.conn !== null) {
             const conn = this.conn;
             this.conn = null;
@@ -326,6 +348,26 @@ export class Socket {
         return true;
     }
 
+    /**
+     * The largest chunk of a file the server accepts in one frame: 0 when it
+     * cannot take uploads over the websocket, undefined until its connect
+     * event arrives on an open connection.
+     */
+    public uploadChunkSize(): number | undefined {
+        return this.ready && this.conn !== null ? this.uploadChunk : undefined;
+    }
+
+    /**
+     * Send a binary frame, returning false when the connection is not ready.
+     */
+    public sendBinary(data: Uint8Array): boolean {
+        if (!this.ready || this.conn === null) {
+            return false;
+        }
+        this.conn.send(data as Uint8Array<ArrayBuffer>);
+        return true;
+    }
+
     public send(e: LiveEvent): void {
         if (!this.ready || this.conn === null) {
             console.warn("connection not ready for send of event", e);
@@ -344,6 +386,12 @@ export class Socket {
         }
         this.trackedEvents.delete(e.id);
         entry.el.dispatchEvent(new Event("ack"));
+    }
+
+    private connectionLost(): void {
+        this.uploadChunk = undefined;
+        this.flushTrackedEvents();
+        this.callbacks.onConnectionLost?.();
     }
 
     private flushTrackedEvents(): void {

@@ -1,0 +1,77 @@
+package live
+
+import (
+	"bytes"
+	"context"
+	"net"
+	"net/http/httptest"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+)
+
+// slowAckListener holds the server's write of an ack until shutdown begins,
+// so the shutdown lands while the ack is being written.
+type slowAckListener struct {
+	net.Listener
+	shutdown <-chan struct{}
+	writing  chan struct{}
+	once     sync.Once
+}
+
+func (l *slowAckListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &slowAckConn{Conn: c, l: l}, nil
+}
+
+type slowAckConn struct {
+	net.Conn
+	l *slowAckListener
+}
+
+func (c *slowAckConn) Write(b []byte) (int, error) {
+	n, err := c.Conn.Write(b)
+	if bytes.Contains(b, []byte(`"t":"ack"`)) {
+		c.l.once.Do(func() { close(c.l.writing) })
+		select {
+		case <-c.l.shutdown:
+		case <-time.After(2 * time.Second):
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return n, err
+}
+
+func TestShutdownDuringWriteClosesGoingAway(t *testing.T) {
+	h := staticHandler()
+	h.HandleEvent("ping", func(context.Context, *Socket, Params) (any, error) { return nil, nil })
+	base, shutdown := context.WithCancel(t.Context())
+	defer shutdown()
+	srv := httptest.NewUnstartedServer(NewHttpHandler(t.Context(), h))
+	l := &slowAckListener{Listener: srv.Listener, shutdown: base.Done(), writing: make(chan struct{})}
+	srv.Listener = l
+	srv.Config.BaseContext = func(net.Listener) context.Context { return base }
+	srv.Start()
+	defer srv.Close()
+
+	conn, _ := connectPage(t, srv.URL, "", "")
+	writeRaw(t, conn, `{"t":"ping","i":1}`)
+	readAck(t, conn, 1)
+	select {
+	case <-l.writing:
+	case <-time.After(time.Second):
+		t.Fatal("ack write was not intercepted")
+	}
+	shutdown()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	_, _, err := conn.Read(ctx)
+	if websocket.CloseStatus(err) != websocket.StatusGoingAway {
+		t.Fatalf("read after shutdown during a write = %v (status %d), want going away", err, websocket.CloseStatus(err))
+	}
+}

@@ -28,6 +28,16 @@ func actorSocket(ctx context.Context) *Socket {
 	return s
 }
 
+// WithoutActorContext returns ctx with any socket actor marker removed so
+// background goroutines derived from a handler context are treated as external
+// callers by Socket.Self and Socket.Render.
+func WithoutActorContext(ctx context.Context) context.Context {
+	if ctx == nil || actorSocket(ctx) == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, actorSocketKey, nil)
+}
+
 // contextWithRequest embed the initiating request within the context.
 func contextWithRequest(ctx context.Context, r *http.Request) context.Context {
 	return context.WithValue(ctx, requestKey, r)

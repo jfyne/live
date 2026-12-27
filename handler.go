@@ -34,11 +34,15 @@ type RenderHandler func(ctx context.Context, rc *RenderContext) (io.Reader, erro
 type ErrorHandler func(ctx context.Context, err error)
 
 // EventHandler a function to handle events, returns the data that should
-// be set to the socket after handling.
+// be set to the socket after handling. Because the returned value replaces any
+// concurrent Socket.Update calls, background goroutines should mutate state via
+// Socket.Self (or use View[S]).
 type EventHandler func(context.Context, *Socket, Params) (any, error)
 
 // SelfHandler a function to handle self events, returns the data that should
-// be set to the socket after handling.
+// be set to the socket after handling. Because the returned value replaces any
+// concurrent Socket.Update calls, background goroutines should mutate state via
+// Socket.Self (or use View[S]).
 type SelfHandler func(context.Context, *Socket, any) (any, error)
 
 // FallbackEventHandler handles client events when no exact HandleEvent handler matches.
@@ -108,7 +112,9 @@ func NewHandler(configs ...HandlerConfig) *Handler {
 }
 
 // HandleEvent handles an event that comes from the client. For example a click
-// from `live-click="myevent"`.
+// from `live-click="myevent"`. Because EventHandler returns the full state to
+// assign back onto the socket, background goroutines should send updates via
+// Socket.Self rather than Socket.Update (or use View[S]).
 func (h *Handler) HandleEvent(t string, handler EventHandler) {
 	h.mu.Lock()
 	h.eventHandlers[t] = handler

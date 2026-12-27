@@ -490,10 +490,12 @@ func TestServeWSLifecycleAndErrors(t *testing.T) {
 	t.Run("wsCtx cancels on disconnect and server cancel closes with StatusGoingAway", func(t *testing.T) {
 		ctx := t.Context()
 		reqCtx, reqCancel := context.WithCancel(context.Background())
+		mountEntered := make(chan struct{})
 		mountCanceled := make(chan struct{})
 		h := staticHandler()
 		h.MountHandler = func(mctx context.Context, s *Socket) (any, error) {
 			if s.Connected() {
+				close(mountEntered)
 				go func() {
 					<-mctx.Done()
 					close(mountCanceled)
@@ -514,6 +516,11 @@ func TestServeWSLifecycleAndErrors(t *testing.T) {
 		defer conn.CloseNow()
 		if ev := readEvent(t, conn); ev.T != EventConnect {
 			t.Fatalf("first event = %q, want connect", ev.T)
+		}
+		select {
+		case <-mountEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("mount handler did not run before cancel")
 		}
 
 		// Cancel request context; server should send StatusGoingAway.

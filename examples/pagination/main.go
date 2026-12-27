@@ -62,7 +62,7 @@ func newItems(count int) []string {
 // getPageOfItems returns a slice of items for the given zero-based page index.
 // In production this would query a service or database.
 func getPageOfItems(items []string, page int) []string {
-	if page < 0 {
+	if page < 0 || page > len(items)/itemsPerPage {
 		return nil
 	}
 	start := page * itemsPerPage

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 
 	"github.com/jfyne/live"
 )
@@ -24,6 +25,7 @@ func WithRoot(construct RootConstructor) live.HandlerConfig {
 		if construct == nil {
 			return errors.New("root constructor cannot be nil")
 		}
+		var pages sync.Map
 		h.MountHandler = func(ctx context.Context, s *live.Socket) (any, error) {
 			root, err := construct(ctx, s)
 			if err != nil {
@@ -35,10 +37,12 @@ func WithRoot(construct RootConstructor) live.HandlerConfig {
 			p := newPage(ctx, s)
 			if s != nil && s.Connected() {
 				s.Assign(p)
+				pages.Store(s, p)
 			}
 			if err := p.mountComponent("", root); err != nil {
 				_ = p.Unmount()
 				if s != nil && s.Connected() {
+					pages.Delete(s)
 					s.Assign(nil)
 				}
 				return nil, fmt.Errorf("failed to mount root component: %w", err)
@@ -83,6 +87,11 @@ func WithRoot(construct RootConstructor) live.HandlerConfig {
 		h.HandleUnmount(func(s *live.Socket) error {
 			if s == nil {
 				return nil
+			}
+			if v, ok := pages.LoadAndDelete(s); ok {
+				if p, ok := v.(*Page); ok && p != nil {
+					return p.Unmount()
+				}
 			}
 			p, ok := s.Assigns().(*Page)
 			if !ok || p == nil {

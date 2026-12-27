@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
@@ -120,6 +121,9 @@ func TestConstructorValidation(t *testing.T) {
 	}
 	if _, err := New[string]("a--b"); !errors.Is(err, ErrInvalidComponentID) {
 		t.Errorf("separator id err = %v, want ErrInvalidComponentID", err)
+	}
+	if _, err := New[string]("row-"); !errors.Is(err, ErrInvalidComponentID) {
+		t.Errorf("trailing hyphen id err = %v, want ErrInvalidComponentID", err)
 	}
 	if _, err := New[string]("ok", nil); err == nil {
 		t.Error("expected error for nil option")
@@ -596,4 +600,351 @@ func TestChildTemplateErrorPropagationAndNode(t *testing.T) {
 	if err := rc.Node(okChild).Render(&buf); err != nil || buf.String() != "<span>streamed</span>" {
 		t.Errorf("rc.Node = (%q, %v), want (<span>streamed</span>, nil)", buf.String(), err)
 	}
+}
+
+func TestPageReviewRegressions(t *testing.T) {
+	t.Run("Unmount checks pointer identity after duplicate ID failure", func(t *testing.T) {
+		var orig *Component[string]
+		h := live.NewHandler(
+			WithRoot(func(_ context.Context, _ *live.Socket) (AnyComponent, error) {
+				return New[string]("root",
+					WithMount(func(_ context.Context, c *Context[string]) (string, error) {
+						var err error
+						orig, err = New[string]("item", WithState("healthy"), WithHTML[string](`<b>{{.State}}</b>`))
+						if err != nil {
+							return "", err
+						}
+						if err := c.Mount(orig); err != nil {
+							return "", err
+						}
+						dup, _ := New[string]("item", WithState("dup"), WithHTML[string](`<b>{{.State}}</b>`))
+						if err := c.Mount(dup); !errors.Is(err, ErrDuplicateComponentID) {
+							return "", fmt.Errorf("expected ErrDuplicateComponentID, got %v", err)
+						}
+						if err := c.Unmount(dup); err != nil {
+							return "", err
+						}
+						if !orig.isMounted() {
+							return "", errors.New("Unmount(dup) removed healthy component")
+						}
+						return "ok", nil
+					}),
+					WithHTML[string](`<html><body>{{.State}}</body></html>`),
+				)
+			}),
+		)
+		e := live.NewHttpHandler(t.Context(), h)
+		srv := httptest.NewServer(e)
+		defer srv.Close()
+
+		resp, err := http.Get(srv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+	})
+
+	t.Run("reentrant unmount does not overflow and blocks orphan mount", func(t *testing.T) {
+		var orphanErr error
+		var unmounted atomic.Int32
+		h := live.NewHandler(
+			WithRoot(func(_ context.Context, _ *live.Socket) (AnyComponent, error) {
+				return New[string]("root",
+					WithMount(func(_ context.Context, c *Context[string]) (string, error) {
+						child, err := New[string]("child",
+							WithState("c"),
+							WithUnmount(func(cc *Context[string]) error {
+								unmounted.Add(1)
+								orphan, _ := New[string]("orphan", WithState("o"), WithHTML[string](`<i>o</i>`))
+								orphanErr = cc.Mount(orphan)
+								return cc.NotifyParent(context.Background(), "closed", cc.ID())
+							}),
+							WithHTML[string](`<span>{{.State}}</span>`),
+						)
+						if err != nil {
+							return "", err
+						}
+						if err := c.Mount(child); err != nil {
+							return "", err
+						}
+						return "ok", nil
+					}),
+					WithSelfPayload("closed", func(_ context.Context, c *Context[string], id string) error {
+						return c.UnmountID(id)
+					}),
+					WithEvent("drop", func(_ context.Context, c *Context[string], _ live.Params) error {
+						return c.UnmountID("child")
+					}),
+					WithHTML[string](`<html><body>{{.State}}</body></html>`),
+				)
+			}),
+		)
+		srv := httptest.NewServer(live.NewHttpHandler(t.Context(), h))
+		defer srv.Close()
+
+		conn, _ := dialWS(t, srv.URL, "")
+		sendAndWait(t, conn, 1, "root--drop", nil)
+		if !errors.Is(orphanErr, ErrComponentNotMounted) {
+			t.Fatalf("Mount inside WithUnmount err = %v, want ErrComponentNotMounted", orphanErr)
+		}
+		if unmounted.Load() != 1 {
+			t.Fatalf("child unmounted %d times, want 1", unmounted.Load())
+		}
+
+		// Also verify normal disconnect path.
+		conn2, _ := dialWS(t, srv.URL, "")
+		_ = conn2.Close(websocket.StatusNormalClosure, "bye")
+		waitFor(t, "disconnect reentrant unmount", func() bool {
+			return unmounted.Load() == 2
+		})
+	})
+
+	t.Run("Context.Go strips actor marker, enforces ErrNotInActor, and Render is nil-safe", func(t *testing.T) {
+		errsCh := make(chan error, 8)
+		selfEntered := make(chan struct{})
+		releaseSelf := make(chan struct{})
+		selfReturned := make(chan struct{})
+		var compCtx *Context[string]
+
+		h := live.NewHandler(
+			WithRoot(func(_ context.Context, _ *live.Socket) (AnyComponent, error) {
+				return New[string]("root",
+					WithMount(func(_ context.Context, c *Context[string]) (string, error) {
+						compCtx = c
+						other, _ := New[string]("other", WithState("x"), WithHTML[string](`<i>x</i>`))
+						if err := c.Mount(other); err != nil {
+							return "", err
+						}
+						c.Go(func(gctx context.Context) {
+							dummy, _ := New[string]("dummy", WithState("d"), WithHTML[string](`<i>d</i>`))
+							errsCh <- c.Mount(dummy)
+							errsCh <- c.Unmount(other)
+							errsCh <- c.UnmountID("other")
+							errsCh <- c.Send(gctx, other, "ev", nil)
+							errsCh <- c.SendID(gctx, "other", "ev", nil)
+							errsCh <- c.NotifyParent(gctx, "ev", nil)
+							if err := c.Socket().Render(gctx); err != nil {
+								t.Errorf("Socket.Render from Go failed: %v", err)
+							}
+							if err := c.Render(gctx); err != nil {
+								t.Errorf("Context.Render from Go failed: %v", err)
+							}
+							_ = c.Self(gctx, "block", nil)
+							close(selfReturned)
+						})
+						return "ready", nil
+					}),
+					WithSelf("block", func(_ context.Context, _ *Context[string], _ any) error {
+						close(selfEntered)
+						<-releaseSelf
+						return nil
+					}),
+					WithHTML[string](`<html><body>{{.State}}</body></html>`),
+				)
+			}),
+		)
+		srv := httptest.NewServer(live.NewHttpHandler(t.Context(), h))
+		defer srv.Close()
+
+		conn, _ := dialWS(t, srv.URL, "")
+		for i := range 6 {
+			select {
+			case err := <-errsCh:
+				if !errors.Is(err, ErrNotInActor) {
+					t.Fatalf("off-actor tree op %d err = %v, want ErrNotInActor", i, err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for off-actor error %d", i)
+			}
+		}
+
+		// c.Self(gctx, ...) must block until actor handles "block".
+		<-selfEntered
+		select {
+		case <-selfReturned:
+			t.Fatal("c.Self inside Context.Go returned immediately without waiting for actor")
+		case <-time.After(50 * time.Millisecond):
+		}
+		close(releaseSelf)
+		<-selfReturned
+
+		_ = conn.Close(websocket.StatusNormalClosure, "bye")
+		waitFor(t, "unmount clears socket", func() bool {
+			return compCtx.Socket() == nil
+		})
+		if err := compCtx.Render(context.Background()); !errors.Is(err, ErrComponentNotMounted) {
+			t.Fatalf("Context.Render after unmount err = %v, want ErrComponentNotMounted", err)
+		}
+	})
+
+	t.Run("WithUnmount runs on graceful shutdown when engine ctx cancels", func(t *testing.T) {
+		rootCtx, rootCancel := context.WithCancel(context.Background())
+		var unmounted atomic.Bool
+		h := live.NewHandler(
+			WithRoot(func(_ context.Context, _ *live.Socket) (AnyComponent, error) {
+				return New[string]("root",
+					WithState("ok"),
+					WithUnmount(func(*Context[string]) error {
+						unmounted.Store(true)
+						return nil
+					}),
+					WithHTML[string](`<html><body>{{.State}}</body></html>`),
+				)
+			}),
+		)
+		srv := httptest.NewServer(live.NewHttpHandler(rootCtx, h))
+		defer srv.Close()
+
+		conn, _ := dialWS(t, srv.URL, "")
+		rootCancel()
+		time.Sleep(20 * time.Millisecond)
+		_ = conn.Close(websocket.StatusNormalClosure, "bye")
+		waitFor(t, "WithUnmount on graceful shutdown", unmounted.Load)
+	})
+
+	t.Run("child mounted during WithParams receives those params", func(t *testing.T) {
+		h := live.NewHandler(
+			WithRoot(func(_ context.Context, _ *live.Socket) (AnyComponent, error) {
+				var active AnyComponent
+				return New[AnyComponent]("root",
+					WithParams(func(_ context.Context, c *Context[AnyComponent], p live.Params) error {
+						if p.String("tab") == "details" && active == nil {
+							ch, err := New[string]("details",
+								WithState("unset"),
+								WithParams(func(_ context.Context, cc *Context[string], cp live.Params) error {
+									cc.Set("item=" + cp.String("item"))
+									return nil
+								}),
+								WithHTML[string](`<span id="det">{{.State}}</span>`),
+							)
+							if err != nil {
+								return err
+							}
+							if err := c.Mount(ch); err != nil {
+								return err
+							}
+							active = ch
+							c.Set(ch)
+						}
+						return nil
+					}),
+					WithHTML[AnyComponent](`<html><body>{{if .State}}{{$.Render .State}}{{end}}</body></html>`),
+				)
+			}),
+		)
+		srv := httptest.NewServer(live.NewHttpHandler(t.Context(), h))
+		defer srv.Close()
+
+		resp, err := http.Get(srv.URL + "/?tab=details&item=42")
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if !strings.Contains(string(body), `>item=42</span>`) {
+			t.Fatalf("GET body = %s, want >item=42</span>", body)
+		}
+
+		conn, _ := dialWS(t, srv.URL, "")
+		if got := sendAndWait(t, conn, 1, live.EventParams, map[string]string{"tab": "details", "item": "99"}); !strings.Contains(got, "item=99") {
+			t.Fatalf("live-patch params = %q, want item=99", got)
+		}
+	})
+
+	t.Run("child Go waits for outermost mount and skips on parent rollback", func(t *testing.T) {
+		var parentCommitted atomic.Bool
+		childSawCommitted := make(chan bool, 1)
+
+		hOK := live.NewHandler(
+			WithRoot(func(_ context.Context, _ *live.Socket) (AnyComponent, error) {
+				return New[string]("root",
+					WithMount(func(_ context.Context, c *Context[string]) (string, error) {
+						ch, err := New[string]("child",
+							WithMount(func(_ context.Context, cc *Context[string]) (string, error) {
+								cc.Go(func(context.Context) {
+									childSawCommitted <- parentCommitted.Load()
+								})
+								return "c", nil
+							}),
+							WithHTML[string](`<b>{{.State}}</b>`),
+						)
+						if err != nil {
+							return "", err
+						}
+						if err := c.Mount(ch); err != nil {
+							return "", err
+						}
+						time.Sleep(30 * time.Millisecond)
+						parentCommitted.Store(true)
+						return "p", nil
+					}),
+					WithHTML[string](`<html><body>{{.State}}</body></html>`),
+				)
+			}),
+		)
+		srvOK := httptest.NewServer(live.NewHttpHandler(t.Context(), hOK))
+		defer srvOK.Close()
+		conn, _ := dialWS(t, srvOK.URL, "")
+		defer conn.CloseNow()
+		select {
+		case ok := <-childSawCommitted:
+			if !ok {
+				t.Fatal("child Go ran before parent mount committed")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("child Go never ran")
+		}
+
+		var failedChildGo atomic.Bool
+		hFail := live.NewHandler(
+			WithRoot(func(_ context.Context, _ *live.Socket) (AnyComponent, error) {
+				return New[string]("root",
+					WithMount(func(_ context.Context, c *Context[string]) (string, error) {
+						ch, _ := New[string]("child",
+							WithMount(func(_ context.Context, cc *Context[string]) (string, error) {
+								cc.Go(func(context.Context) {
+									failedChildGo.Store(true)
+								})
+								return "c", nil
+							}),
+							WithHTML[string](`<b>{{.State}}</b>`),
+						)
+						if err := c.Mount(ch); err != nil {
+							return "", err
+						}
+						if c.Connected() {
+							return "", errors.New("parent failed")
+						}
+						return "get-ok", nil
+					}),
+					WithHTML[string](`<html><body>{{.State}}</body></html>`),
+				)
+			}),
+		)
+		srvFail := httptest.NewServer(live.NewHttpHandler(t.Context(), hFail))
+		defer srvFail.Close()
+		resp, err := http.Get(srvFail.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		getBody, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		m := testSocketIDRe.FindStringSubmatch(string(getBody))
+		if m == nil {
+			t.Fatalf("missing live-socket-id in %s", getBody)
+		}
+		wsURL := "ws" + strings.TrimPrefix(srvFail.URL, "http") + "?_psid=" + m[1]
+		connFail, _, err := websocket.Dial(t.Context(), wsURL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer connFail.CloseNow()
+		time.Sleep(50 * time.Millisecond)
+		if failedChildGo.Load() {
+			t.Fatal("child Go ran despite parent mount failure and rollback")
+		}
+	})
 }

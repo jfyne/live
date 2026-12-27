@@ -7,27 +7,45 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/jfyne/live"
 )
 
+type pendingGoTask struct {
+	comp AnyComponent
+	ctx  context.Context
+	fn   func(context.Context)
+}
+
 // Page owns the mounted component tree for a single socket.
-// It is stored in socket.Assigns(), so cleanup happens automatically on
-// disconnect or HTTP state TTL expiration with no global registry.
+// It requires an in-memory live.SocketStateStore.
+//
+// WithUnmount runs on WebSocket disconnect and dynamic Context.Unmount /
+// UnmountID calls, not on HTTP GET renders (matching live.Handler.UnmountHandler).
+// Acquire long-lived resources only when c.Connected() is true.
 type Page struct {
-	socket     *live.Socket
-	ctx        context.Context
-	cancel     context.CancelFunc
-	root       AnyComponent
-	components map[string]AnyComponent
-	parents    map[string]string
-	children   map[string][]string
-	order      []string
-	unmounted  bool
+	socket        *live.Socket
+	ctx           context.Context
+	cancel        context.CancelFunc
+	root          AnyComponent
+	components    map[string]AnyComponent
+	parents       map[string]string
+	children      map[string][]string
+	unmounting    map[string]bool
+	order         []string
+	lastParams    live.Params
+	hasLastParams bool
+	inParamsPass  bool
+	paramsSeen    map[string]bool
+	goMu          sync.Mutex
+	mountDepth    int
+	pendingGo     []pendingGoTask
+	unmounted     bool
 }
 
 func newPage(ctx context.Context, s *live.Socket) *Page {
-	pageCtx, cancel := context.WithCancel(ctx)
+	pageCtx, cancel := context.WithCancel(live.WithoutActorContext(ctx))
 	return &Page{
 		socket:     s,
 		ctx:        pageCtx,
@@ -35,6 +53,32 @@ func newPage(ctx context.Context, s *live.Socket) *Page {
 		components: map[string]AnyComponent{},
 		parents:    map[string]string{},
 		children:   map[string][]string{},
+		unmounting: map[string]bool{},
+	}
+}
+
+func (p *Page) deferGo(comp AnyComponent, ctx context.Context, fn func(context.Context)) bool {
+	p.goMu.Lock()
+	defer p.goMu.Unlock()
+	if p.mountDepth <= 0 {
+		return false
+	}
+	p.pendingGo = append(p.pendingGo, pendingGoTask{comp: comp, ctx: ctx, fn: fn})
+	return true
+}
+
+func (p *Page) flushPendingGo() {
+	p.goMu.Lock()
+	tasks := p.pendingGo
+	p.pendingGo = nil
+	p.goMu.Unlock()
+	if len(tasks) == 0 || p.socket == nil || !p.socket.Connected() || p.unmounted {
+		return
+	}
+	for _, task := range tasks {
+		if task.comp.isMounted() && task.ctx.Err() == nil {
+			go task.fn(task.ctx)
+		}
 	}
 }
 
@@ -43,10 +87,10 @@ func (p *Page) mountComponent(parentID string, comp AnyComponent) error {
 		return errors.New("component cannot be nil")
 	}
 	id := comp.ID()
-	if id == "" || strings.Contains(id, eventSeparator) {
+	if !isValidComponentID(id) {
 		return fmt.Errorf("%w: %q", ErrInvalidComponentID, id)
 	}
-	if p.unmounted {
+	if p.unmounted || (parentID != "" && p.unmounting[parentID]) {
 		return ErrComponentNotMounted
 	}
 	if comp.isMounted() {
@@ -65,6 +109,19 @@ func (p *Page) mountComponent(parentID string, comp AnyComponent) error {
 		parentCtx = parent.context()
 	}
 
+	p.goMu.Lock()
+	p.mountDepth++
+	p.goMu.Unlock()
+	defer func() {
+		p.goMu.Lock()
+		p.mountDepth--
+		shouldFlush := p.mountDepth == 0
+		p.goMu.Unlock()
+		if shouldFlush {
+			p.flushPendingGo()
+		}
+	}()
+
 	childCtx, cancel := context.WithCancel(parentCtx)
 	p.components[id] = comp
 	if parentID == "" {
@@ -79,14 +136,37 @@ func (p *Page) mountComponent(parentID string, comp AnyComponent) error {
 		_ = p.unmountComponent(id, true)
 		return err
 	}
+	if p.hasLastParams && !p.inParamsPass && comp.hasParams() {
+		if err := comp.dispatchParams(childCtx, p.lastParams); err != nil {
+			_ = p.unmountComponent(id, false)
+			return err
+		}
+	}
 	return nil
 }
 
+func (p *Page) unmountExact(child AnyComponent) error {
+	if child == nil {
+		return nil
+	}
+	id := child.ID()
+	cur, ok := p.components[id]
+	if !ok || cur != child {
+		return nil
+	}
+	return p.unmountComponent(id, false)
+}
+
 func (p *Page) unmountComponent(id string, skipSelfUnmount bool) error {
+	if p.unmounting[id] {
+		return nil
+	}
 	comp, ok := p.components[id]
 	if !ok {
 		return nil
 	}
+	p.unmounting[id] = true
+	defer delete(p.unmounting, id)
 	var errs []error
 	// Tear down children in reverse mount order before the parent.
 	kids := slices.Clone(p.children[id])
@@ -176,14 +256,34 @@ func (p *Page) dispatchSelf(ctx context.Context, rawEvent string, data any) erro
 }
 
 func (p *Page) dispatchParams(ctx context.Context, params live.Params) error {
+	p.lastParams = params
+	p.hasLastParams = true
+	p.inParamsPass = true
+	p.paramsSeen = map[string]bool{}
+	defer func() {
+		p.inParamsPass = false
+		p.paramsSeen = nil
+	}()
+
 	var errs []error
-	for _, id := range slices.Clone(p.order) {
-		comp, ok := p.components[id]
-		if !ok || !comp.hasParams() {
-			continue
+	for {
+		progressed := false
+		for _, id := range slices.Clone(p.order) {
+			if p.paramsSeen[id] {
+				continue
+			}
+			p.paramsSeen[id] = true
+			progressed = true
+			comp, ok := p.components[id]
+			if !ok || !comp.hasParams() {
+				continue
+			}
+			if err := comp.dispatchParams(ctx, params); err != nil {
+				errs = append(errs, err)
+			}
 		}
-		if err := comp.dispatchParams(ctx, params); err != nil {
-			errs = append(errs, err)
+		if !progressed {
+			break
 		}
 	}
 	return errors.Join(errs...)

@@ -8,7 +8,12 @@ import (
 	"fmt"
 	"html/template"
 	"io"
+	"log/slog"
 )
+
+type keepStateType struct{}
+
+var keepState = keepStateType{}
 
 // RenderData carries typed state and render metadata to a View renderer.
 type RenderData[S any] struct {
@@ -18,6 +23,8 @@ type RenderData[S any] struct {
 }
 
 // SocketOf wraps a *Socket with typed accessors for state type S.
+// Typed state requires an in-memory SocketStateStore (or a store that returns
+// values of concrete type S).
 type SocketOf[S any] struct {
 	*Socket
 }
@@ -29,8 +36,13 @@ func (s *SocketOf[S]) State() S {
 	if s == nil || s.Socket == nil {
 		return zero
 	}
-	v, ok := s.Assigns().(S)
+	cur := s.Assigns()
+	if cur == nil {
+		return zero
+	}
+	v, ok := cur.(S)
 	if !ok {
+		slog.Warn("socket state type mismatch", "socket", s.ID(), "got", fmt.Sprintf("%T", cur), "want", fmt.Sprintf("%T", zero))
 		return zero
 	}
 	return v
@@ -60,9 +72,12 @@ func (s *SocketOf[S]) Update(fn func(state *S)) {
 		return
 	}
 	s.Socket.Update(func(cur any) any {
+		var zero S
 		v, ok := cur.(S)
 		if !ok {
-			var zero S
+			if cur != nil {
+				slog.Warn("socket state type mismatch", "socket", s.ID(), "got", fmt.Sprintf("%T", cur), "want", fmt.Sprintf("%T", zero))
+			}
 			v = zero
 		}
 		fn(&v)
@@ -96,7 +111,7 @@ func NewView[S any](opts ...ViewOption[S]) (*View[S], error) {
 			var zero S
 			return zero, nil
 		}
-		return so.State(), nil
+		return keepState, nil
 	}
 	for _, opt := range opts {
 		if opt == nil {
@@ -215,7 +230,7 @@ func (v *View[S]) HandleEvent(event string, fn func(ctx context.Context, s *Sock
 	}
 	v.handler.HandleEvent(event, func(ctx context.Context, s *Socket, p Params) (any, error) {
 		err := fn(ctx, &SocketOf[S]{Socket: s}, p)
-		return s.Assigns(), err
+		return keepState, err
 	})
 }
 
@@ -226,7 +241,7 @@ func (v *View[S]) HandleSelf(event string, fn func(ctx context.Context, s *Socke
 	}
 	v.handler.HandleSelf(event, func(ctx context.Context, s *Socket, d any) (any, error) {
 		err := fn(ctx, &SocketOf[S]{Socket: s}, d)
-		return s.Assigns(), err
+		return keepState, err
 	})
 }
 
@@ -237,7 +252,7 @@ func (v *View[S]) HandleParams(fn func(ctx context.Context, s *SocketOf[S], p Pa
 	}
 	v.handler.HandleParams(func(ctx context.Context, s *Socket, p Params) (any, error) {
 		err := fn(ctx, &SocketOf[S]{Socket: s}, p)
-		return s.Assigns(), err
+		return keepState, err
 	})
 }
 
@@ -257,8 +272,9 @@ func HandleSelfPayload[S any, P any](v *View[S], event string, fn func(ctx conte
 }
 
 // DecodePayload converts data to P using a direct type assertion fast path,
-// falling back to JSON round-tripping for json.RawMessage, map[string]any, and
-// []any payloads produced by JSON-based PubSub transports.
+// falling back to JSON round-tripping for json.RawMessage and JSON-decoded
+// values (map[string]any, []any, json.Number, string, float64, bool) produced
+// by JSON-based PubSub transports.
 func DecodePayload[P any](data any) (P, error) {
 	if p, ok := data.(P); ok {
 		return p, nil
@@ -270,7 +286,7 @@ func DecodePayload[P any](data any) (P, error) {
 	raw, ok := data.(json.RawMessage)
 	if !ok {
 		switch data.(type) {
-		case map[string]any, []any:
+		case map[string]any, []any, json.Number, string, float64, bool:
 			var err error
 			raw, err = json.Marshal(data)
 			if err != nil {

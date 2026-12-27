@@ -1,6 +1,7 @@
 package live
 
 import (
+	"bytes"
 	"encoding/json"
 )
 
@@ -32,6 +33,21 @@ type Event struct {
 	ID       int             `json:"i,omitempty"`
 	Data     json.RawMessage `json:"d,omitempty"`
 	SelfData any             `json:"s,omitempty"`
+}
+
+// UnmarshalJSON decodes Event using json.Decoder.UseNumber so large integers
+// in SelfData preserve full precision as json.Number across JSON PubSub
+// transports while keeping string, bool, map, and slice values intact.
+func (e *Event) UnmarshalJSON(b []byte) error {
+	type eventAlias Event
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.UseNumber()
+	var alias eventAlias
+	if err := dec.Decode(&alias); err != nil {
+		return err
+	}
+	*e = Event(alias)
+	return nil
 }
 
 // Params extract params from inbound message.

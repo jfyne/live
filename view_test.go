@@ -2,6 +2,7 @@ package live
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html/template"
@@ -9,8 +10,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestViewOptionsValidation(t *testing.T) {
@@ -95,16 +98,14 @@ func TestViewCounterClockAndChatPatterns(t *testing.T) {
 				return err
 			}),
 			WithViewMount(func(_ context.Context, s *SocketOf[clock]) error {
-				if !s.HasState() {
-					s.Set(clock{Ticks: 1})
-				}
 				s.Go(func(ctx context.Context) {
 					if !s.Connected() {
 						getGoRan.Store(true)
 						return
 					}
 					wsGoStarted.Store(true)
-					// State must already be committed when Go starts.
+					// State must already be committed when Go starts even though
+					// s.Go was called before s.Set.
 					if s.State().Ticks < 1 {
 						t.Errorf("expected initial state committed before Go started, got %d", s.State().Ticks)
 					}
@@ -112,6 +113,9 @@ func TestViewCounterClockAndChatPatterns(t *testing.T) {
 					<-ctx.Done()
 					wsGoCanceled.Store(true)
 				})
+				if !s.HasState() {
+					s.Set(clock{Ticks: 1})
+				}
 				return nil
 			}),
 			WithViewUnmount(func(*SocketOf[clock]) error {
@@ -217,6 +221,106 @@ func TestViewCounterClockAndChatPatterns(t *testing.T) {
 		e.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/", nil))
 		if rr.Code != http.StatusTeapot {
 			t.Errorf("status = %d, want %d", rr.Code, http.StatusTeapot)
+		}
+	})
+}
+
+func TestViewReviewRegressions(t *testing.T) {
+	t.Run("no-op View handlers do not overwrite concurrent Update", func(t *testing.T) {
+		v, err := NewView[int](
+			WithViewRender(func(_ context.Context, w io.Writer, d RenderData[int]) error {
+				_, err := fmt.Fprintf(w, "<html><body>%d</body></html>", d.State)
+				return err
+			}),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v.HandleEvent("noop", func(context.Context, *SocketOf[int], Params) error { return nil })
+		v.HandleSelf("noop", func(context.Context, *SocketOf[int], any) error { return nil })
+		v.HandleParams(func(context.Context, *SocketOf[int], Params) error { return nil })
+
+		ctx := t.Context()
+		e := NewHttpHandler(ctx, v.Handler())
+		s := NewSocket(ctx, e, "view-update")
+		e.AddSocket(s)
+		so := &SocketOf[int]{Socket: s}
+
+		const n = 2000
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for range n {
+				so.Update(func(c *int) { *c++ })
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for range n {
+				_ = e.CallEvent(ctx, "noop", s, Event{})
+				_ = e.handleSelf(ctx, "noop", s, Event{T: "noop"})
+				_ = e.CallParams(ctx, s, Event{T: EventParams})
+			}
+		}()
+		wg.Wait()
+		if got := so.State(); got != n {
+			t.Fatalf("state = %d, want %d", got, n)
+		}
+	})
+
+	t.Run("Event JSON round-trip preserves int64 precision and scalar types", func(t *testing.T) {
+		roundTrip := func(t *testing.T, v any) any {
+			t.Helper()
+			b, err := json.Marshal(Event{T: "ev", SelfData: v})
+			if err != nil {
+				t.Fatalf("marshal %T: %v", v, err)
+			}
+			var out Event
+			if err := json.Unmarshal(b, &out); err != nil {
+				t.Fatalf("unmarshal %T: %v", v, err)
+			}
+			return out.SelfData
+		}
+
+		type bigID struct {
+			ID int64 `json:"id"`
+		}
+		gotBig, err := DecodePayload[bigID](roundTrip(t, bigID{ID: 9007199254740993}))
+		if err != nil || gotBig.ID != 9007199254740993 {
+			t.Fatalf("bigID = (%+v, %v), want 9007199254740993", gotBig, err)
+		}
+
+		gotInt, err := DecodePayload[int](roundTrip(t, 42))
+		if err != nil || gotInt != 42 {
+			t.Fatalf("int = (%d, %v), want 42", gotInt, err)
+		}
+
+		gotInt64, err := DecodePayload[int64](roundTrip(t, int64(9007199254740993)))
+		if err != nil || gotInt64 != 9007199254740993 {
+			t.Fatalf("int64 = (%d, %v), want 9007199254740993", gotInt64, err)
+		}
+
+		now := time.Date(2026, 12, 27, 8, 0, 0, 123456000, time.UTC)
+		gotTime, err := DecodePayload[time.Time](roundTrip(t, now))
+		if err != nil || !gotTime.Equal(now) {
+			t.Fatalf("time.Time = (%v, %v), want %v", gotTime, err, now)
+		}
+
+		gotBytes, err := DecodePayload[[]byte](roundTrip(t, []byte("hello")))
+		if err != nil || string(gotBytes) != "hello" {
+			t.Fatalf("[]byte = (%q, %v), want hello", gotBytes, err)
+		}
+
+		type roomID string
+		gotRoom, err := DecodePayload[roomID](roundTrip(t, roomID("lobby")))
+		if err != nil || gotRoom != "lobby" {
+			t.Fatalf("roomID = (%q, %v), want lobby", gotRoom, err)
+		}
+
+		gotBool, err := DecodePayload[bool](roundTrip(t, true))
+		if err != nil || !gotBool {
+			t.Fatalf("bool = (%v, %v), want true", gotBool, err)
 		}
 	})
 }

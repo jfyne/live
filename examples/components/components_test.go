@@ -145,10 +145,47 @@ func TestPageComponentValidateAddTickAndRemoveClock(t *testing.T) {
 	if got := send(4, "app--"+addTime, map[string]string{"tz": "Invalid/Zone"}); !strings.Contains(got, "does not exist") {
 		t.Errorf("invalid submit patch = %q, want validation error", got)
 	}
-	if got := send(5, "app--"+addTime, map[string]string{"tz": " UTC "}); !strings.Contains(got, ">UTC</p>") || !strings.Contains(got, `id="clock-1"`) {
-		t.Errorf("add-time patch = %q, want clock-1 UTC clock", got)
+	addPatch := send(5, "app--"+addTime, map[string]string{"tz": " UTC "})
+	if !strings.Contains(addPatch, ">UTC</p>") || !strings.Contains(addPatch, `id="clock-1"`) {
+		t.Errorf("add-time patch = %q, want clock-1 UTC clock", addPatch)
 	}
 	withClock := runtime.NumGoroutine()
+
+	// Verify live ticks actually update the rendered HH:MM:SS timestamp.
+	// Diff patches may contain either <time>HH:MM:SS</time> or just the text node.
+	timePattern := regexp.MustCompile(`\b\d{2}:\d{2}:\d{2}\b`)
+	var initialTime string
+	if m := timePattern.FindStringSubmatch(addPatch); m != nil {
+		initialTime = m[0]
+	}
+	var tickChanged bool
+	tickDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(tickDeadline) {
+		ev := readEvent()
+		if ev.T != live.EventPatch {
+			continue
+		}
+		var patches []live.Patch
+		if err := json.Unmarshal(ev.Data, &patches); err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range patches {
+			if m := timePattern.FindStringSubmatch(p.HTML); m != nil {
+				if initialTime == "" {
+					initialTime = m[0]
+				} else if m[0] != initialTime {
+					tickChanged = true
+					break
+				}
+			}
+		}
+		if tickChanged {
+			break
+		}
+	}
+	if !tickChanged {
+		t.Errorf("expected clock-1 <time> patch to advance from %q (addPatch=%q)", initialTime, addPatch)
+	}
 
 	// Send repeated validation events while clock-1 ticks rapidly under -race.
 	for i := range 5 {

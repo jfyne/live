@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -31,6 +32,8 @@ func TestGetPageOfItems(t *testing.T) {
 		{"middle", 1, items[5:10]},
 		{"partial last", 2, items[10:12]},
 		{"out of bounds", 3, nil},
+		{"overflow max int", math.MaxInt, nil},
+		{"overflow huge page", 1844674407370955162, nil},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

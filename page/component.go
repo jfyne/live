@@ -14,7 +14,7 @@ import (
 )
 
 var (
-	// ErrInvalidComponentID is returned when a component ID is empty or contains "--".
+	// ErrInvalidComponentID is returned when a component ID is empty, contains "--", or ends with "-".
 	ErrInvalidComponentID = errors.New("invalid component ID")
 	// ErrDuplicateComponentID is returned when mounting a component whose ID is already mounted on the page.
 	ErrDuplicateComponentID = errors.New("duplicate component ID")
@@ -24,9 +24,15 @@ var (
 	ErrComponentAlreadyMounted = errors.New("component is already mounted")
 	// ErrNoParent is returned when NotifyParent is called on the root component.
 	ErrNoParent = errors.New("component has no parent")
+	// ErrNotInActor is returned when a page tree operation is called off the socket actor goroutine.
+	ErrNotInActor = errors.New("component tree operation must run on the socket actor (use Context.Self from Context.Go)")
 )
 
 const eventSeparator = "--"
+
+func isValidComponentID(id string) bool {
+	return id != "" && !strings.Contains(id, eventSeparator) && !strings.HasSuffix(id, "-")
+}
 
 // AnyComponent lets parent components hold and render heterogeneous child components.
 type AnyComponent interface {
@@ -64,19 +70,17 @@ type Component[S any] struct {
 	paramsHandlers []func(ctx context.Context, c *Context[S], p live.Params) error
 	renderer       func(w io.Writer, rc RenderContext[S]) error
 
-	page      *Page
-	parentID  string
-	ctx       context.Context
-	cancel    context.CancelFunc
-	mounted   bool
-	mounting  bool
-	pendingGo []func(context.Context)
+	page     *Page
+	parentID string
+	ctx      context.Context
+	cancel   context.CancelFunc
+	mounted  bool
 }
 
 // New creates a new typed Component with a validated ID and options.
 func New[S any](id string, opts ...Option[S]) (*Component[S], error) {
-	if id == "" || strings.Contains(id, eventSeparator) {
-		return nil, fmt.Errorf("%w: %q (must be non-empty and not contain %q)", ErrInvalidComponentID, id, eventSeparator)
+	if !isValidComponentID(id) {
+		return nil, fmt.Errorf("%w: %q (must be non-empty, not contain %q, and not end with %q)", ErrInvalidComponentID, id, eventSeparator, "-")
 	}
 	c := &Component[S]{
 		id:         id,
@@ -137,45 +141,18 @@ func (c *Component[S]) mount(ctx context.Context, p *Page, parentID string, canc
 	c.ctx = ctx
 	c.cancel = cancel
 	c.mounted = true
-	c.mounting = true
-	c.pendingGo = nil
 	c.stateMu.Unlock()
 
 	if c.onMount != nil {
 		state, err := c.onMount(ctx, c.newContext())
 		if err != nil {
-			c.stateMu.Lock()
-			c.mounting = false
-			c.pendingGo = nil
-			c.stateMu.Unlock()
 			return err
 		}
 		c.stateMu.Lock()
 		c.state = state
-		c.mounting = false
-		pending := c.pendingGo
-		c.pendingGo = nil
 		c.stateMu.Unlock()
-		launchPending(ctx, p, pending)
-		return nil
 	}
-
-	c.stateMu.Lock()
-	c.mounting = false
-	pending := c.pendingGo
-	c.pendingGo = nil
-	c.stateMu.Unlock()
-	launchPending(ctx, p, pending)
 	return nil
-}
-
-func launchPending(ctx context.Context, p *Page, pending []func(context.Context)) {
-	if len(pending) == 0 || ctx.Err() != nil || p == nil || p.socket == nil || !p.socket.Connected() {
-		return
-	}
-	for _, fn := range pending {
-		go fn(ctx)
-	}
 }
 
 func (c *Component[S]) unmount() error {
@@ -191,12 +168,10 @@ func (c *Component[S]) markUnmounted() {
 	}
 	c.stateMu.Lock()
 	c.mounted = false
-	c.mounting = false
 	c.page = nil
 	c.parentID = ""
 	c.ctx = nil
 	c.cancel = nil
-	c.pendingGo = nil
 	c.stateMu.Unlock()
 }
 
@@ -321,6 +296,8 @@ func WithState[S any](initial S) Option[S] {
 }
 
 // WithMount sets the mount lifecycle handler that returns the initial state S.
+// The returned value replaces the component's state when mount succeeds; if
+// WithMount mutates state via c.Update or child notifications, return c.State().
 func WithMount[S any](fn func(ctx context.Context, c *Context[S]) (S, error)) Option[S] {
 	return func(c *Component[S]) error {
 		if fn == nil {
@@ -331,8 +308,10 @@ func WithMount[S any](fn func(ctx context.Context, c *Context[S]) (S, error)) Op
 	}
 }
 
-// WithUnmount sets the unmount lifecycle handler called when the component or
-// socket tears down.
+// WithUnmount sets the unmount lifecycle handler called when a WebSocket
+// disconnects or the component is dynamically unmounted. It does not run for
+// HTTP GET renders, so long-lived resources should only be acquired when
+// c.Connected() is true.
 func WithUnmount[S any](fn func(c *Context[S]) error) Option[S] {
 	return func(c *Component[S]) error {
 		if fn == nil {
@@ -506,6 +485,8 @@ func (c *Context[S]) Set(state S) {
 }
 
 // Update atomically transforms the component's state under its state lock.
+// fn must not call back into Context methods (such as State, Set, Update,
+// Socket, Mount, Unmount, Self, Send, or Render) or perform slow I/O.
 func (c *Context[S]) Update(fn func(state *S)) {
 	if fn == nil {
 		return
@@ -541,6 +522,16 @@ func (c *Context[S]) Event(name string) string {
 	return c.comp.Event(name)
 }
 
+// Render triggers a re-render of the component's socket. It returns
+// ErrComponentNotMounted if the component is no longer mounted.
+func (c *Context[S]) Render(ctx context.Context) error {
+	s := c.Socket()
+	if s == nil {
+		return ErrComponentNotMounted
+	}
+	return s.Render(ctx)
+}
+
 func (c *Context[S]) currentPage() (*Page, string, error) {
 	c.comp.stateMu.RLock()
 	p := c.comp.page
@@ -553,26 +544,46 @@ func (c *Context[S]) currentPage() (*Page, string, error) {
 	return p, parentID, nil
 }
 
-// Mount mounts child as a descendant of this component.
+func (c *Context[S]) requireActor(ctx context.Context) (*Page, string, error) {
+	p, parentID, err := c.currentPage()
+	if err != nil {
+		return nil, "", err
+	}
+	if p.socket != nil && !p.socket.InActor(ctx) {
+		return nil, "", ErrNotInActor
+	}
+	return p, parentID, nil
+}
+
+// Mount mounts child as a descendant of this component. Must run on the socket
+// actor goroutine; returns ErrNotInActor otherwise.
 func (c *Context[S]) Mount(child AnyComponent) error {
-	p, _, err := c.currentPage()
+	p, _, err := c.requireActor(nil)
 	if err != nil {
 		return err
 	}
 	return p.mountComponent(c.comp.id, child)
 }
 
-// Unmount recursively unmounts child and cancels its scoped context.
+// Unmount recursively unmounts child (matching pointer identity) and cancels
+// its scoped context. Must run on the socket actor goroutine; returns
+// ErrNotInActor otherwise.
 func (c *Context[S]) Unmount(child AnyComponent) error {
 	if child == nil {
 		return nil
 	}
-	return c.UnmountID(child.ID())
+	p, _, err := c.requireActor(nil)
+	if err != nil {
+		return err
+	}
+	return p.unmountExact(child)
 }
 
-// UnmountID recursively unmounts the component with id and cancels its scoped context.
+// UnmountID recursively unmounts the component with id and cancels its scoped
+// context. Must run on the socket actor goroutine; returns ErrNotInActor
+// otherwise.
 func (c *Context[S]) UnmountID(id string) error {
-	p, _, err := c.currentPage()
+	p, _, err := c.requireActor(nil)
 	if err != nil {
 		return err
 	}
@@ -581,24 +592,23 @@ func (c *Context[S]) UnmountID(id string) error {
 
 // Go runs fn in a goroutine scoped to this component's lifetime. It is a no-op
 // during HTTP GET renders (!Connected()) or after unmount. When called during
-// Mount, launch is deferred until initial state is committed.
+// Mount, launch is deferred until the outermost mount succeeds. The context
+// passed to fn does not carry the socket actor marker; use Self (or Render) to
+// interact with the component tree from fn instead of Mount, Unmount, Send, or
+// NotifyParent.
 func (c *Context[S]) Go(fn func(ctx context.Context)) {
 	if fn == nil || !c.Connected() {
 		return
 	}
-	c.comp.stateMu.Lock()
-	if !c.comp.mounted {
-		c.comp.stateMu.Unlock()
-		return
-	}
-	if c.comp.mounting {
-		c.comp.pendingGo = append(c.comp.pendingGo, fn)
-		c.comp.stateMu.Unlock()
-		return
-	}
+	c.comp.stateMu.RLock()
+	mounted := c.comp.mounted
+	p := c.comp.page
 	compCtx := c.comp.ctx
-	c.comp.stateMu.Unlock()
-	if compCtx == nil || compCtx.Err() != nil {
+	c.comp.stateMu.RUnlock()
+	if !mounted || p == nil || compCtx == nil || compCtx.Err() != nil {
+		return
+	}
+	if p.deferGo(c.comp, compCtx, fn) {
 		return
 	}
 	go fn(compCtx)
@@ -614,7 +624,8 @@ func (c *Context[S]) Self(ctx context.Context, event string, data any) error {
 }
 
 // Send synchronously delivers event and data to target's WithSelf handler within
-// the same actor turn.
+// the same actor turn. Returns ErrNotInActor if called off the socket actor
+// (use Self from Context.Go).
 func (c *Context[S]) Send(ctx context.Context, target AnyComponent, event string, data any) error {
 	if target == nil {
 		return ErrComponentNotMounted
@@ -623,9 +634,10 @@ func (c *Context[S]) Send(ctx context.Context, target AnyComponent, event string
 }
 
 // SendID synchronously delivers event and data to the mounted component with
-// targetID within the same actor turn.
+// targetID within the same actor turn. Returns ErrNotInActor if called off the
+// socket actor (use Self from Context.Go).
 func (c *Context[S]) SendID(ctx context.Context, targetID, event string, data any) error {
-	p, _, err := c.currentPage()
+	p, _, err := c.requireActor(ctx)
 	if err != nil {
 		return err
 	}
@@ -633,9 +645,10 @@ func (c *Context[S]) SendID(ctx context.Context, targetID, event string, data an
 }
 
 // NotifyParent synchronously delivers event and data to this component's parent
-// WithSelf handler within the same actor turn.
+// WithSelf handler within the same actor turn. Returns ErrNotInActor if called
+// off the socket actor (use Self from Context.Go).
 func (c *Context[S]) NotifyParent(ctx context.Context, event string, data any) error {
-	p, parentID, err := c.currentPage()
+	p, parentID, err := c.requireActor(ctx)
 	if err != nil {
 		return err
 	}

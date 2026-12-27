@@ -29,7 +29,7 @@ cd examples && go mod tidy && go vet ./... && go build ./... && go test -race ./
 
 - **Per-socket actor model (`engine.go`, `socket.go`):** Socket state mutations and renders execute sequentially on the socket's actor goroutine. Do not mutate socket state concurrently from outside the actor or make an actor block waiting on its own mailbox.
 - **Drain on write failure:** Keep the bounded drain path when socket writes fail so already-queued events are not silently dropped during disconnect/teardown.
-- **Close codes:** Use `1001` for normal shutdown and deliberate `DeleteSocket`; reserve `1011` for unexpected failures (panic or mailbox overflow).
+- **Close codes:** Use `1001` for normal shutdown and deliberate `DeleteSocket`, `1008` for mailbox overflow or slow sockets, and `1011` for unexpected internal errors or panics.
 - **API compatibility:** Prefer the typed `live.View[S]` and `page.Component[S]` APIs for new examples/features while keeping the classic `live.Handler` API backwards compatible.
 
 ### Go Conventions
@@ -67,14 +67,15 @@ go generate web/build.go           # Rebuild embedded browser bundle via go gene
 ### Architecture & Invariants
 
 - **Instance-scoped client (`src/live.ts`):** `Live` owns its `AbortController`, `Forms`, `EventDispatch`, `Patcher`, `Socket`, and `Events`. Keep zero global static singletons and zero circular imports. `live.destroy()` must cleanly cancel timers, close the socket before aborting listeners (so `ack` clears loading classes), tear down hooks, and reset form/patch state.
-- **Root-delegated events (`src/events.ts`):** Attach delegated listeners once on `document`/`window` via `{ signal }`. Do not reintroduce `live-*-wired` DOM mutations. Keep `focus`/`blur` and `submit` in capture phase (`submit` must read form values before target-phase hooks clear inputs, as in `examples/chat`).
+- **Event wiring (`src/events.ts`):** Track wired element listeners in a `WeakMap` (no `live-*-wired` DOM mutations) and attach single `window` listeners (`live-window-*`, `popstate`) via `{ signal }`. Key debounce timers by `(element, attribute)`. Wire `live-click` before `live-patch`, wire elements before `mountSubtree()` so `live-submit` reads form values before target-phase hooks clear inputs (as in `examples/chat`), suppress `live-focus`/`live-blur` while `forms.isHydrating()` is true, and immediately clear loading classes when `sendAndTrack` returns `false` (offline).
 - **DOM patching & hooks (`src/patch.ts`, `src/sync.ts`, `src/event.ts`):**
-  - Preserve `SVG` and `MathML` namespaces when parsing patch HTML.
+  - Parse patch HTML in the new node's parent context (`target.parentElement` for `Replace`, `target` for `Append`/`Prepend`) using `importNode(parent, false)` for non-XHTML parents (`SVG`, `MathML`, `foreignObject`).
   - Tear down removed hook subtrees in reverse DOM order (children before parent) and auto-unsubscribe `handleEvent` cleanups.
-  - Migrate hook subscriptions when replacing an element with the same `live-hook` name instead of remounting.
+  - On same-hook replacement, clean up the old element's `handleEvent` subscriptions (`cleanupElement`) without firing `beforeDestroy`/`destroyed`, then call `updated()` and remount (`mounted()`) after `forms.hydrate()` and `wireElements()`.
+  - Store one unique subscription entry per `handleEvent` registration so shared callbacks fire and unsubscribe independently.
   - Track mounted hooks and cleanups with `WeakSet`/`WeakMap`, and guard hook lookups with `Object.hasOwn`.
-- **WebSocket lifecycle (`src/socket.ts`):** Preserve exponential backoff with jitter, immediate retry on `window` `"online"`, stale-socket event guards (`this.conn !== conn`), malformed JSON handling, and flushing in-flight `trackedEvents` on `close` so `live-*-loading` classes do not stick.
-- **Form preservation (`src/forms.ts`):** Escape attribute selectors for names such as `user[email]`, preserve caret selection (`selectionStart`/`selectionEnd`/`selectionDirection`), handle checkboxes/radios/`<select multiple>`, and skip controls untouched by a patch.
+- **WebSocket lifecycle (`src/socket.ts`):** Preserve exponential backoff with jitter (resetting on first `patch` or after `stableDelayMs`, not bare `open`), immediate retry on `window` `"online"`, stale-socket event guards (`this.conn !== conn`), malformed JSON handling, and flushing in-flight `trackedEvents` on `close` so `live-*-loading` classes do not stick.
+- **Form preservation (`src/forms.ts`):** Match controls via `form.elements` (handling special names like `user[email]` and external `form="id"` inputs), skip untouched controls (`snap.el.isConnected && snap.el.form === form`), skip disabled and non-editable inputs (`submit`, `button`, `reset`, `image`, `file`, `hidden`), restore checkboxes/radios only when user-dirty (`checked !== defaultChecked`), preserve caret selection (`selectionStart`/`selectionEnd`/`selectionDirection`), and expose `isHydrating()` during `hydrate()` so restored focus does not fire `live-focus`.
 - **Uploads (`src/events.ts`):** Use `fetch` with `AbortSignal`, apply `live-submit-loading` immediately, and remove it on non-OK responses or errors.
 
 ### TypeScript & Generated-Asset Rules

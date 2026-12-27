@@ -7,7 +7,7 @@ export type Params = Record<string, unknown>;
 
 export interface ParamSender {
     send(e: LiveEvent): void;
-    sendAndTrack(e: LiveEvent, element: HTMLElement): void;
+    sendAndTrack(e: LiveEvent, element: HTMLElement): boolean;
 }
 
 /**
@@ -56,15 +56,15 @@ export function UpdateURLParams(
     path: string,
     element: HTMLElement | undefined,
     sender: ParamSender,
-): void {
+): boolean {
     window.history.pushState({}, "", path);
     if (element === undefined) {
         sender.send(new LiveEvent("params", { ...GetURLParams(path) }));
-    } else {
-        const params = GetParams(element);
-        sender.sendAndTrack(
-            new LiveEvent("params", { ...params, ...GetURLParams(path) }, LiveEvent.GetID()),
-            element,
-        );
+        return true;
     }
+    const params = GetParams(element);
+    return sender.sendAndTrack(
+        new LiveEvent("params", { ...params, ...GetURLParams(path) }, LiveEvent.GetID()),
+        element,
+    );
 }

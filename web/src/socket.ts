@@ -18,6 +18,7 @@ export interface SocketOptions {
     signal?: AbortSignal;
     baseDelayMs?: number;
     maxDelayMs?: number;
+    stableDelayMs?: number;
     jitter?: () => number;
 }
 
@@ -36,16 +37,19 @@ export class Socket {
     private disconnectNotified = false;
     private reconnectAttempt = 0;
     private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+    private stableTimer: ReturnType<typeof setTimeout> | undefined;
     private readonly trackedEvents = new Map<number, { ev: LiveEvent; el: HTMLElement }>();
     private readonly callbacks: SocketCallbacks;
     private readonly baseDelayMs: number;
     private readonly maxDelayMs: number;
+    private readonly stableDelayMs: number;
     private readonly jitter: () => number;
 
     constructor(callbacks: SocketCallbacks = {}, options: SocketOptions = {}) {
         this.callbacks = callbacks;
         this.baseDelayMs = options.baseDelayMs ?? 1000;
         this.maxDelayMs = options.maxDelayMs ?? 30_000;
+        this.stableDelayMs = options.stableDelayMs ?? 5000;
         this.jitter = options.jitter ?? Math.random;
 
         window.addEventListener(
@@ -108,6 +112,8 @@ export class Socket {
         }
         clearTimeout(this.reconnectTimer);
         this.reconnectTimer = undefined;
+        clearTimeout(this.stableTimer);
+        this.stableTimer = undefined;
         if (this.conn !== null) {
             const prev = this.conn;
             this.conn = null;
@@ -135,6 +141,8 @@ export class Socket {
                 return;
             }
             this.ready = false;
+            clearTimeout(this.stableTimer);
+            this.stableTimer = undefined;
             this.flushTrackedEvents();
             console.warn(`WebSocket Disconnected code: ${ev.code}, reason: ${ev.reason}`);
             if (this.closed) {
@@ -162,9 +170,13 @@ export class Socket {
             if (this.conn !== conn) {
                 return;
             }
-            this.reconnectAttempt = 0;
             this.disconnectNotified = false;
             this.ready = true;
+            clearTimeout(this.stableTimer);
+            this.stableTimer = setTimeout(() => {
+                this.stableTimer = undefined;
+                this.reconnectAttempt = 0;
+            }, this.stableDelayMs);
             this.callbacks.onReconnected?.();
         });
 
@@ -194,6 +206,9 @@ export class Socket {
                     break;
                 }
                 case "patch":
+                    clearTimeout(this.stableTimer);
+                    this.stableTimer = undefined;
+                    this.reconnectAttempt = 0;
                     this.callbacks.onPatch?.(e);
                     break;
                 case "params": {
@@ -228,6 +243,8 @@ export class Socket {
         this.closed = true;
         clearTimeout(this.reconnectTimer);
         this.reconnectTimer = undefined;
+        clearTimeout(this.stableTimer);
+        this.stableTimer = undefined;
         this.ready = false;
         this.flushTrackedEvents();
         if (this.conn !== null) {
@@ -244,13 +261,14 @@ export class Socket {
     /**
      * Send an event and keep track of it until the ack event comes back.
      */
-    public sendAndTrack(e: LiveEvent, element: HTMLElement): void {
+    public sendAndTrack(e: LiveEvent, element: HTMLElement): boolean {
         if (!this.ready || this.conn === null) {
             console.warn("connection not ready for send of event", e);
-            return;
+            return false;
         }
         this.trackedEvents.set(e.id, { ev: e, el: element });
         this.conn.send(e.serialize());
+        return true;
     }
 
     public send(e: LiveEvent): void {

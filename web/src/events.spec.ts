@@ -11,7 +11,7 @@ beforeEach(() => {
 
 after(teardownDOM);
 
-function makeTransport(): {
+function makeTransport(connected = true): {
     transport: EventsTransport;
     sent: LiveEvent[];
     tracked: Array<{ ev: LiveEvent; el: HTMLElement }>;
@@ -20,7 +20,13 @@ function makeTransport(): {
     const tracked: Array<{ ev: LiveEvent; el: HTMLElement }> = [];
     const transport: EventsTransport = {
         send: (ev) => sent.push(ev),
-        sendAndTrack: (ev, el) => tracked.push({ ev, el }),
+        sendAndTrack: (ev, el) => {
+            if (!connected) {
+                return false;
+            }
+            tracked.push({ ev, el });
+            return true;
+        },
         url: (protocol) => `${protocol}//localhost/upload`,
     };
     return { transport, sent, tracked };
@@ -257,7 +263,7 @@ test("live-change handles internal inputs, external form attr, and debounce", (t
     abort.abort();
 });
 
-test("live-submit runs in capture phase before hook clears input and uploads files via fetch with loading state", async (t) => {
+test("live-submit runs before hook clears input and uploads files via fetch with loading state", async (t) => {
     const errSpy = t.mock.method(console, "error", () => {});
     const { transport, tracked } = makeTransport();
     const abort = new AbortController();
@@ -271,7 +277,7 @@ test("live-submit runs in capture phase before hook clears input and uploads fil
     `;
     events.init();
 
-    // Simulate chat example hook clearing input in bubble-phase submit listener.
+    // Simulate chat example hook clearing input in bubble-phase submit listener registered after wireElements.
     const form = document.getElementById("sform") as HTMLFormElement;
     const msg = document.getElementById("msg") as HTMLInputElement;
     form.addEventListener("submit", () => {
@@ -333,4 +339,119 @@ test("live-submit runs in capture phase before hook clears input and uploads fil
 
     events.destroy();
     abort.abort();
+});
+
+test("debounce keys by (element, attribute), nested live-* bubble properly, stopPropagation ancestors do not block, and live-click precedes live-patch", (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { transport, tracked } = makeTransport();
+    const abort = new AbortController();
+    const events = new Events(transport, new EventDispatch(), abort.signal);
+
+    document.body.innerHTML = `
+        <form id="df" live-change="chg">
+            <input id="dk" name="q" live-keydown="down" live-keyup="up" live-debounce="50" />
+        </form>
+        <div id="outer" live-click="outer"><button id="inner" live-click="inner">x</button></div>
+        <div id="kouter" live-keydown="close" live-key="Escape">
+            <input id="kinner" live-keydown="save" live-key="Enter" />
+        </div>
+        <div id="sp"><button id="spbtn" live-click="inside">x</button></div>
+        <a id="pc" href="?p=2" live-patch live-click="clk">x</a>
+    `;
+    document.getElementById("sp")!.addEventListener("click", (e) => e.stopPropagation());
+    events.init();
+
+    // Debounce state is independent per attribute on the same element.
+    const dk = document.getElementById("dk")!;
+    dk.dispatchEvent(new KeyboardEvent("keydown", { key: "a", bubbles: true }));
+    dk.dispatchEvent(new KeyboardEvent("keyup", { key: "a", bubbles: true }));
+    dk.dispatchEvent(new Event("input", { bubbles: true }));
+    t.mock.timers.tick(60);
+    assert.deepEqual(tracked.map((x) => x.ev.typ).sort(), ["chg", "down", "up"]);
+
+    // Nested live-click fires inner then outer.
+    tracked.length = 0;
+    document.getElementById("inner")!.click();
+    assert.deepEqual(
+        tracked.map((x) => x.ev.typ),
+        ["inner", "outer"],
+    );
+
+    // Non-matching live-key bubbles to ancestor live-keydown.
+    tracked.length = 0;
+    document
+        .getElementById("kinner")!
+        .dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    assert.deepEqual(
+        tracked.map((x) => x.ev.typ),
+        ["close"],
+    );
+
+    // Ancestor stopPropagation does not block inner live-click.
+    tracked.length = 0;
+    document.getElementById("spbtn")!.click();
+    assert.deepEqual(
+        tracked.map((x) => x.ev.typ),
+        ["inside"],
+    );
+
+    // Child stopPropagation still stops outer live-click.
+    tracked.length = 0;
+    const inner = document.getElementById("inner")!;
+    inner.addEventListener("click", (e) => e.stopPropagation());
+    inner.click();
+    assert.deepEqual(
+        tracked.map((x) => x.ev.typ),
+        ["inner"],
+    );
+
+    // live-click fires before live-patch on the same element.
+    tracked.length = 0;
+    (document.getElementById("pc") as HTMLAnchorElement).click();
+    assert.deepEqual(
+        tracked.map((x) => x.ev.typ),
+        ["clk", "params"],
+    );
+
+    events.destroy();
+    abort.abort();
+});
+
+test("suppresses focus/blur while hydrating and clears loading class when offline", () => {
+    let hydrating = true;
+    const { transport, tracked } = makeTransport(true);
+    const abort = new AbortController();
+    const events = new Events(transport, new EventDispatch(), abort.signal, () => hydrating);
+    document.body.innerHTML = `<input id="f" live-focus="foc" live-blur="blr" />`;
+    events.init();
+
+    const input = document.getElementById("f")!;
+    input.dispatchEvent(new Event("focus"));
+    input.dispatchEvent(new Event("blur"));
+    assert.equal(tracked.length, 0);
+
+    hydrating = false;
+    input.dispatchEvent(new Event("focus"));
+    assert.equal(tracked.length, 1);
+    assert.equal(tracked[0].ev.typ, "foc");
+    events.destroy();
+    abort.abort();
+
+    // Offline click clears loading class immediately when sendAndTrack returns false.
+    const offline = makeTransport(false);
+    const abort2 = new AbortController();
+    const events2 = new Events(offline.transport, new EventDispatch(), abort2.signal);
+    document.body.innerHTML = `
+        <button id="b" live-click="x">x</button>
+        <a id="p" href="?x=1" live-patch>p</a>
+    `;
+    events2.init();
+    const btn = document.getElementById("b")!;
+    btn.click();
+    assert.equal(btn.classList.contains("live-click-loading"), false);
+    const patchEl = document.getElementById("p")!;
+    patchEl.click();
+    assert.equal(patchEl.classList.contains("live-patch-loading"), false);
+    events2.destroy();
+    abort2.abort();
 });

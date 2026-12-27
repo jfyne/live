@@ -108,7 +108,7 @@ test("uses the cookie when the page has no ID, and handles multiple/empty cookie
     assert.equal(new Socket().getID(), "");
 });
 
-test("exponential backoff with jitter, cap, reset on open, code 1001, online reconnect, and close()", (t) => {
+test("exponential backoff with jitter, cap, reset on patch/stability, code 1001, online reconnect, and close()", (t) => {
     t.mock.timers.enable({ apis: ["setTimeout"] });
     t.mock.method(console, "warn", () => {});
 
@@ -120,7 +120,13 @@ test("exponential backoff with jitter, cap, reset on open, code 1001, online rec
             onDisconnected: () => disconnected++,
             onReconnected: () => reconnected++,
         },
-        { signal: abort.signal, baseDelayMs: 1000, maxDelayMs: 4000, jitter: () => 1 },
+        {
+            signal: abort.signal,
+            baseDelayMs: 1000,
+            maxDelayMs: 4000,
+            stableDelayMs: 5000,
+            jitter: () => 1,
+        },
     );
     socket.dial();
     FakeWebSocket.last.emit("open", {});
@@ -134,28 +140,59 @@ test("exponential backoff with jitter, cap, reset on open, code 1001, online rec
     t.mock.timers.tick(1);
     assert.equal(FakeWebSocket.urls.length, 2);
 
-    // Attempt 1: 2000ms (does not double-notify disconnected)
+    // Opening and closing immediately without a patch keeps backing off (attempt 1: 2000ms).
+    FakeWebSocket.last.emit("open", {});
     FakeWebSocket.last.emit("close", { code: 1006, reason: "again" });
-    assert.equal(disconnected, 1);
+    assert.equal(disconnected, 2);
     t.mock.timers.tick(1999);
     assert.equal(FakeWebSocket.urls.length, 2);
     t.mock.timers.tick(1);
     assert.equal(FakeWebSocket.urls.length, 3);
 
+    // Consecutive closes without opening do not double-notify disconnected.
+    FakeWebSocket.last.emit("close", { code: 1006, reason: "still-down" });
+    assert.equal(disconnected, 2);
+    t.mock.timers.tick(4000);
+    assert.equal(FakeWebSocket.urls.length, 4);
+
+    // Receiving a patch resets backoff immediately to baseDelayMs (1000ms).
+    FakeWebSocket.last.emit("open", {});
+    FakeWebSocket.last.message("patch", []);
+    FakeWebSocket.last.emit("close", { code: 1006, reason: "after-patch" });
+    t.mock.timers.tick(999);
+    assert.equal(FakeWebSocket.urls.length, 4);
+    t.mock.timers.tick(1);
+    assert.equal(FakeWebSocket.urls.length, 5);
+
+    // Back up to attempt 1 (2000ms) if closed before stability window.
+    FakeWebSocket.last.emit("open", {});
+    FakeWebSocket.last.emit("close", { code: 1006, reason: "flapping" });
+    t.mock.timers.tick(2000);
+    assert.equal(FakeWebSocket.urls.length, 6);
+
+    // Staying open past stableDelayMs resets backoff to baseDelayMs (1000ms).
+    FakeWebSocket.last.emit("open", {});
+    t.mock.timers.tick(5000);
+    FakeWebSocket.last.emit("close", { code: 1006, reason: "after-stable" });
+    t.mock.timers.tick(999);
+    assert.equal(FakeWebSocket.urls.length, 6);
+    t.mock.timers.tick(1);
+    assert.equal(FakeWebSocket.urls.length, 7);
+
     // Browser "online" event triggers immediate reconnect and resets attempt counter.
     FakeWebSocket.last.emit("close", { code: 1006, reason: "offline" });
     window.dispatchEvent(new Event("online"));
-    assert.equal(FakeWebSocket.urls.length, 4);
+    assert.equal(FakeWebSocket.urls.length, 8);
 
     // Code 1001 does not schedule reconnect.
     FakeWebSocket.last.emit("close", { code: 1001, reason: "going away" });
     t.mock.timers.tick(10_000);
-    assert.equal(FakeWebSocket.urls.length, 4);
+    assert.equal(FakeWebSocket.urls.length, 8);
 
     // close() stops further reconnects cleanly.
     socket.close();
     t.mock.timers.tick(10_000);
-    assert.equal(FakeWebSocket.urls.length, 4);
+    assert.equal(FakeWebSocket.urls.length, 8);
     abort.abort();
 });
 

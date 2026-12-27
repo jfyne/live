@@ -15,11 +15,10 @@ import {
     type PatchEvent,
 } from "./sync.ts";
 
-const SVG_NS = "http://www.w3.org/2000/svg";
-const MATHML_NS = "http://www.w3.org/1998/Math/MathML";
+const XHTML_NS = "http://www.w3.org/1999/xhtml";
 
 /**
- * Instance-scoped DOM patcher with namespace-aware fragment parsing and full
+ * Instance-scoped DOM patcher with parent-context fragment parsing and full
  * subtree hook lifecycle management.
  */
 export class Patcher {
@@ -28,10 +27,12 @@ export class Patcher {
     private page: Document | null = null;
     private readonly dispatch: EventDispatch;
     private readonly forms: Forms;
+    private readonly onHydrated: (() => void) | undefined;
 
-    constructor(dispatch: EventDispatch, forms: Forms) {
+    constructor(dispatch: EventDispatch, forms: Forms, onHydrated?: () => void) {
         this.dispatch = dispatch;
         this.forms = forms;
+        this.onHydrated = onHydrated;
     }
 
     /**
@@ -52,29 +53,36 @@ export class Patcher {
         if (!Array.isArray(event.data)) {
             return;
         }
+        const pendingMounts: Element[] = [];
         this.forms.dehydrate();
 
         for (const p of event.data as PatchEvent[]) {
             if (p.Action === Sync) {
-                this.sync(p.HTML);
+                this.sync(p.HTML, pendingMounts);
                 continue;
             }
-            this.applyPatch(p);
+            this.applyPatch(p, pendingMounts);
             this.updatePage(p);
         }
 
         this.forms.hydrate();
+        this.onHydrated?.();
+        for (const root of pendingMounts) {
+            if (root.isConnected) {
+                this.dispatch.mountSubtree(root);
+            }
+        }
     }
 
     /**
      * Change only what differs between the last known page and this one.
      */
-    private sync(html: string): void {
+    private sync(html: string, pendingMounts: Element[]): void {
         const from = this.page ?? currentPage();
         const to = parsePage(html);
         if (bodyTextChanged(from, to)) {
             for (const p of diffHead(from, to)) {
-                this.applyPatch(p);
+                this.applyPatch(p, pendingMounts);
             }
             const oldChildren = Array.from(document.body.children);
             for (const child of oldChildren) {
@@ -84,10 +92,10 @@ export class Patcher {
             for (const child of oldChildren) {
                 this.dispatch.destroyedSubtree(child, true);
             }
-            this.dispatch.mountSubtree(document.body);
+            pendingMounts.push(document.body);
         } else {
             for (const p of diffPages(from, to)) {
-                this.applyPatch(p);
+                this.applyPatch(p, pendingMounts);
             }
         }
         this.page = to;
@@ -106,19 +114,19 @@ export class Patcher {
                 if (e.HTML === "") {
                     target.remove();
                 } else {
-                    target.replaceWith(this.html2Node(e.HTML, target.namespaceURI));
+                    target.replaceWith(this.html2Node(e.HTML, target.parentElement));
                 }
                 break;
             case Append:
-                target.append(this.html2Node(e.HTML, target.namespaceURI));
+                target.append(this.html2Node(e.HTML, target));
                 break;
             case Prepend:
-                target.prepend(this.html2Node(e.HTML, target.namespaceURI));
+                target.prepend(this.html2Node(e.HTML, target));
                 break;
         }
     }
 
-    private applyPatch(e: PatchEvent): void {
+    private applyPatch(e: PatchEvent, pendingMounts: Element[]): void {
         if (e.Action === Noop) {
             return;
         }
@@ -134,7 +142,7 @@ export class Patcher {
                     target.remove();
                     this.dispatch.destroyedSubtree(target, true);
                 } else {
-                    const newNode = this.html2Node(e.HTML, target.namespaceURI);
+                    const newNode = this.html2Node(e.HTML, target.parentElement);
                     if (newNode instanceof Element) {
                         const oldHook = elementHook(target);
                         const newHook = elementHook(newNode);
@@ -149,10 +157,10 @@ export class Patcher {
                             this.dispatch.destroyed(el);
                         }
                         if (sameHook) {
-                            this.dispatch.migrateHook(target, newNode);
+                            this.dispatch.cleanupElement(target);
                         }
                         this.dispatch.updated(newNode);
-                        this.dispatch.mountSubtree(newNode);
+                        pendingMounts.push(newNode);
                     } else {
                         this.dispatch.beforeDestroySubtree(target, true);
                         target.replaceWith(newNode);
@@ -161,51 +169,41 @@ export class Patcher {
                 }
                 break;
             case Append: {
-                const newNode = this.html2Node(e.HTML, target.namespaceURI);
+                const newNode = this.html2Node(e.HTML, target);
                 if (newNode instanceof Element) {
                     this.dispatch.beforeUpdate(target, newNode);
                 }
                 target.append(newNode);
                 this.dispatch.updated(target);
                 if (newNode instanceof Element) {
-                    this.dispatch.mountSubtree(newNode);
+                    pendingMounts.push(newNode);
                 }
                 break;
             }
             case Prepend: {
-                const newNode = this.html2Node(e.HTML, target.namespaceURI);
+                const newNode = this.html2Node(e.HTML, target);
                 if (newNode instanceof Element) {
                     this.dispatch.beforeUpdate(target, newNode);
                 }
                 target.prepend(newNode);
                 this.dispatch.updated(target);
                 if (newNode instanceof Element) {
-                    this.dispatch.mountSubtree(newNode);
+                    pendingMounts.push(newNode);
                 }
                 break;
             }
         }
     }
 
-    private html2Node(html: string, namespaceURI: string | null): Node {
+    private html2Node(html: string, parent: Element | null): Node {
         const trimmed = html.trim();
         const template = document.createElement("template");
-        if (namespaceURI === SVG_NS && !/^<svg[\s>/]/i.test(trimmed)) {
-            template.innerHTML = `<svg xmlns="${SVG_NS}">${trimmed}</svg>`;
-            return (
-                template.content.firstElementChild?.firstChild ?? document.createTextNode(trimmed)
-            );
-        }
-        if (namespaceURI === MATHML_NS && !/^<math[\s>/]/i.test(trimmed)) {
-            template.innerHTML = `<math xmlns="${MATHML_NS}">${trimmed}</math>`;
-            return (
-                template.content.firstElementChild?.firstChild ?? document.createTextNode(trimmed)
-            );
+        if (parent !== null && parent.namespaceURI !== null && parent.namespaceURI !== XHTML_NS) {
+            const box = template.content.ownerDocument.importNode(parent, false) as Element;
+            box.innerHTML = trimmed;
+            return box.firstChild ?? document.createTextNode(trimmed);
         }
         template.innerHTML = trimmed;
-        if (template.content.firstChild === null) {
-            return document.createTextNode(trimmed);
-        }
-        return template.content.firstChild;
+        return template.content.firstChild ?? document.createTextNode(trimmed);
     }
 }

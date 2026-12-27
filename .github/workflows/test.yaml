@@ -87,6 +87,9 @@ jobs:
         run: npm run lint
       - name: Build
         run: npm run build
+      - name: Check generated bundle is up to date
+        if: runner.os == 'Linux'
+        run: git diff --exit-code browser
       - name: Build package
         run: npm run prepublishOnly
       - name: Test

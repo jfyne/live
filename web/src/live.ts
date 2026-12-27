@@ -45,7 +45,9 @@ export class Live {
         const dispatch = new EventDispatch(this.hooks, this.dom, {
             send: (ev) => this.socket?.send(ev),
         });
-        const patcher = new Patcher(dispatch, forms);
+        const patcher = new Patcher(dispatch, forms, () => {
+            this.events?.wireElements();
+        });
         const socket = new Socket(
             {
                 onConnect: (data, ev) => {
@@ -73,7 +75,7 @@ export class Live {
             },
             { ...this.socketOptions, signal: abort.signal },
         );
-        const events = new Events(socket, dispatch, abort.signal);
+        const events = new Events(socket, dispatch, abort.signal, () => forms.isHydrating());
 
         this.forms = forms;
         this.dispatch = dispatch;

@@ -124,33 +124,99 @@ test("empty REPLACE tears down entire hook subtree in reverse order and unsubscr
     ]);
 });
 
-test("same-hook REPLACE migrates subscriptions without remounting", () => {
+test("same-hook REPLACE cleans up old subscriptions and remounts new element", () => {
     let mounts = 0;
+    let destroys = 0;
     let pings = 0;
+    let clicks = 0;
+    const order: string[] = [];
     dispatch = new EventDispatch({
         box: {
             mounted() {
                 mounts++;
+                order.push("mounted");
                 this.handleEvent("p", () => pings++);
+                this.el.addEventListener("click", () => clicks++);
+            },
+            updated() {
+                order.push("updated");
+            },
+            destroyed() {
+                destroys++;
+                order.push("destroyed");
             },
         },
     });
     patcher = new Patcher(dispatch, new Forms());
     document.body.innerHTML = `<div live-hook="box" _l0="">1</div>`;
     dispatch.mountSubtree(document.body);
+    order.length = 0;
+
     patcher.handle(
         new LiveEvent("patch", [
             { Anchor: "_l0", Action: 1, HTML: `<div live-hook="box" _l0="">2</div>` },
         ]),
     );
+    assert.deepEqual(order, ["updated", "mounted"]);
+    assert.equal(mounts, 2);
+    assert.equal(destroys, 0);
+
     dispatch.handleEvent(new LiveEvent("p", null));
-    assert.equal(mounts, 1);
     assert.equal(pings, 1);
 
-    // Removing the migrated node still cleans up the migrated subscription.
+    (document.querySelector("[_l0]") as HTMLElement).click();
+    assert.equal(clicks, 1);
+
+    // Removing the remounted node cleans up its subscription.
     patcher.handle(new LiveEvent("patch", [{ Anchor: "_l0", Action: 1, HTML: "" }]));
     dispatch.handleEvent(new LiveEvent("p", null));
     assert.equal(pings, 1);
+    assert.equal(destroys, 1);
+});
+
+test("mounted() runs after forms.hydrate() so hooks see restored input values", () => {
+    let seen: string | undefined;
+    dispatch = new EventDispatch({
+        h: {
+            mounted() {
+                seen = (this.el as HTMLInputElement).value;
+            },
+        },
+    });
+    patcher = new Patcher(dispatch, new Forms());
+    document.body.innerHTML = `<form id="f"><div _la=""><input name="q" id="i"></div></form>`;
+    (document.getElementById("i") as HTMLInputElement).value = "typed";
+    patcher.handle(
+        new LiveEvent("patch", [
+            {
+                Anchor: "_la",
+                Action: 1,
+                HTML: `<div _la=""><input name="q" id="i" live-hook="h"></div>`,
+            },
+        ]),
+    );
+    assert.equal(seen, "typed");
+});
+
+test("replacing SVG with HTML parses in parent XHTML namespace", () => {
+    document.body.innerHTML = `<div id="r"><svg _l_svg="" width="5"></svg></div>`;
+    patcher.handle(
+        new LiveEvent("patch", [{ Anchor: "_l_svg", Action: 1, HTML: `<p _l_svg="">Done</p>` }]),
+    );
+    const p = document.querySelector("#r")!.firstElementChild!;
+    assert.equal(p.tagName, "P");
+    assert.equal(p.namespaceURI, "http://www.w3.org/1999/xhtml");
+    assert.equal(p.textContent, "Done");
+
+    patcher.handle(
+        new LiveEvent("patch", [
+            { Anchor: "_l_svg", Action: 1, HTML: `<button _l_svg="">Go</button>` },
+        ]),
+    );
+    const btn = document.querySelector("#r")!.firstElementChild!;
+    assert.equal(btn.tagName, "BUTTON");
+    assert.equal(btn.namespaceURI, "http://www.w3.org/1999/xhtml");
+    assert.equal(btn.textContent, "Go");
 });
 
 test("SVG child patches preserve SVG namespaceURI", () => {

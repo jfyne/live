@@ -67,6 +67,10 @@ export class LiveEvent {
     }
 }
 
+interface EventSubscription {
+    callback: (data: unknown) => void;
+}
+
 /**
  * EventDispatch sends lifecycle events to hooked elements and dispatches
  * events pushed from the server. Subscriptions registered via handleEvent are
@@ -76,7 +80,7 @@ export class EventDispatch {
     private readonly hooks: Hooks;
     private readonly dom: DOM | undefined;
     private readonly sender: EventSender | undefined;
-    private readonly eventHandlers = new Map<string, Set<(data: unknown) => void>>();
+    private readonly eventHandlers = new Map<string, Set<EventSubscription>>();
     private readonly elementCleanups = new WeakMap<Element, Array<() => void>>();
     private readonly mountedHooks = new WeakSet<Element>();
 
@@ -94,8 +98,8 @@ export class EventDispatch {
         if (!handlers) {
             return;
         }
-        for (const handler of Array.from(handlers)) {
-            handler(ev.data);
+        for (const entry of Array.from(handlers)) {
+            entry.callback(ev.data);
         }
     }
 
@@ -140,22 +144,6 @@ export class EventDispatch {
     public destroyedSubtree(root: Element, includeRoot = true): void {
         for (const el of this.collectHookedSubtree(root, includeRoot)) {
             this.destroyed(el);
-        }
-    }
-
-    /**
-     * Move hook mount tracking and handleEvent cleanups from fromEl to toEl so
-     * replacing an element with the same live-hook preserves subscriptions.
-     */
-    public migrateHook(fromEl: Element, toEl: Element): void {
-        if (this.mountedHooks.has(fromEl)) {
-            this.mountedHooks.add(toEl);
-            this.mountedHooks.delete(fromEl);
-        }
-        const cleanups = this.elementCleanups.get(fromEl);
-        if (cleanups) {
-            this.elementCleanups.set(toEl, cleanups);
-            this.elementCleanups.delete(fromEl);
         }
     }
 
@@ -274,7 +262,11 @@ export class EventDispatch {
         document.body.classList.add(ClassError);
     }
 
-    private cleanupElement(el: Element): void {
+    /**
+     * Remove mount tracking and run handleEvent cleanups for an element without
+     * firing beforeDestroy/destroyed lifecycle hooks.
+     */
+    public cleanupElement(el: Element): void {
         const cleanups = this.elementCleanups.get(el);
         this.elementCleanups.delete(el);
         this.mountedHooks.delete(el);
@@ -318,13 +310,14 @@ export class EventDispatch {
                 set = new Set();
                 this.eventHandlers.set(e, set);
             }
-            set.add(cb);
+            const entry: EventSubscription = { callback: cb };
+            set.add(entry);
             const unsubscribe = (): void => {
                 const cur = this.eventHandlers.get(e);
                 if (!cur) {
                     return;
                 }
-                cur.delete(cb);
+                cur.delete(entry);
                 if (cur.size === 0) {
                     this.eventHandlers.delete(e);
                 }

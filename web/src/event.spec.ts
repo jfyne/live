@@ -187,3 +187,36 @@ test("EventDispatch runs typed hooks, DOM callback, pushEvent, handleEvent, and 
     assert.equal(document.body.classList.contains(ClassDisconnected), false);
     assert.equal(document.body.classList.contains(ClassError), true);
 });
+
+test("shared handleEvent callback fires once per registration and unsubscribes independently", () => {
+    let calls = 0;
+    const cb = () => {
+        calls++;
+    };
+    const dispatch = new EventDispatch({
+        h: {
+            mounted() {
+                this.handleEvent("x", cb);
+            },
+        },
+    });
+    const a = document.createElement("div");
+    a.setAttribute("live-hook", "h");
+    const b = document.createElement("div");
+    b.setAttribute("live-hook", "h");
+    document.body.append(a, b);
+
+    dispatch.mountSubtree(document.body);
+    dispatch.handleEvent(new LiveEvent("x", 1));
+    assert.equal(calls, 2);
+
+    dispatch.destroyed(a);
+    calls = 0;
+    dispatch.handleEvent(new LiveEvent("x", 2));
+    assert.equal(calls, 1);
+
+    dispatch.destroyed(b);
+    calls = 0;
+    dispatch.handleEvent(new LiveEvent("x", 3));
+    assert.equal(calls, 0);
+});

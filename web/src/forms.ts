@@ -1,11 +1,14 @@
 type FormControl = HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
 
+const NON_EDITABLE_TYPES = new Set(["submit", "button", "reset", "image", "file", "hidden"]);
+
 interface FieldSnapshot {
     el: FormControl;
     name: string;
     type: string;
     value: string;
     checked: boolean;
+    checkedDirty: boolean;
     selectedValues?: string[];
     focus: boolean;
     selectionStart: number | null;
@@ -26,8 +29,21 @@ export interface FileInput {
 export type FormValue = string | string[] | FileInput | Record<string, FileInput[]>;
 export type FormValues = Record<string, FormValue>;
 
-function escapeAttrValue(value: string): string {
-    return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+function isEditableControl(el: Element): el is FormControl {
+    if (!(
+        el instanceof HTMLInputElement ||
+        el instanceof HTMLTextAreaElement ||
+        el instanceof HTMLSelectElement
+    )) {
+        return false;
+    }
+    if (el.name === "" || el.disabled) {
+        return false;
+    }
+    if (el instanceof HTMLInputElement && NON_EDITABLE_TYPES.has(el.type)) {
+        return false;
+    }
+    return true;
 }
 
 function readSelection(el: FormControl): {
@@ -76,6 +92,14 @@ export class Forms {
     private static readonly upKey = "uploads";
     private readonly state = new Map<string, FieldSnapshot[]>();
     private readonly warnedForms = new WeakSet<HTMLFormElement>();
+    private hydrating = false;
+
+    /**
+     * Report whether hydrate() is currently restoring form state (including focus).
+     */
+    public isHydrating(): boolean {
+        return this.hydrating;
+    }
 
     /**
      * Clear any saved form snapshots.
@@ -99,14 +123,7 @@ export class Forms {
 
             const entries: FieldSnapshot[] = [];
             for (const el of Array.from(form.elements)) {
-                if (!(
-                    el instanceof HTMLInputElement ||
-                    el instanceof HTMLTextAreaElement ||
-                    el instanceof HTMLSelectElement
-                )) {
-                    continue;
-                }
-                if (el.name === "") {
+                if (!isEditableControl(el)) {
                     continue;
                 }
                 const sel = readSelection(el);
@@ -116,6 +133,8 @@ export class Forms {
                     type: el instanceof HTMLInputElement ? el.type : el.tagName.toLowerCase(),
                     value: el.value,
                     checked: el instanceof HTMLInputElement ? el.checked : false,
+                    checkedDirty:
+                        el instanceof HTMLInputElement ? el.checked !== el.defaultChecked : false,
                     focus: el === document.activeElement,
                     selectionStart: sel.selectionStart,
                     selectionEnd: sel.selectionEnd,
@@ -134,85 +153,89 @@ export class Forms {
      * Restore saved form state onto controls replaced during patching.
      */
     public hydrate(): void {
-        for (const [formID, snapshots] of this.state) {
-            const form = document.getElementById(formID);
-            if (!(form instanceof HTMLFormElement)) {
-                this.state.delete(formID);
-                continue;
-            }
-
-            const nameCounts = new Map<string, number>();
-            for (const snap of snapshots) {
-                const index = nameCounts.get(snap.name) ?? 0;
-                nameCounts.set(snap.name, index + 1);
-
-                // Skip controls that were not replaced by the patch.
-                if (snap.el.isConnected && form.contains(snap.el)) {
+        this.hydrating = true;
+        try {
+            for (const [formID, snapshots] of this.state) {
+                const form = document.getElementById(formID);
+                if (!(form instanceof HTMLFormElement)) {
+                    this.state.delete(formID);
                     continue;
                 }
 
-                const matches = Array.from(
-                    form.querySelectorAll<FormControl>(`[name="${escapeAttrValue(snap.name)}"]`),
-                );
-                if (matches.length === 0) {
-                    continue;
-                }
+                const formControls = Array.from(form.elements).filter(isEditableControl);
+                const nameCounts = new Map<string, number>();
+                for (const snap of snapshots) {
+                    const index = nameCounts.get(snap.name) ?? 0;
+                    nameCounts.set(snap.name, index + 1);
 
-                let target: FormControl | undefined;
-                if (snap.type === "checkbox" || snap.type === "radio") {
-                    target =
-                        matches.find(
-                            (m) =>
-                                m instanceof HTMLInputElement &&
-                                m.type === snap.type &&
-                                m.value === snap.value,
-                        ) ?? (matches.length === 1 ? matches[0] : undefined);
-                } else {
-                    target = matches[index] ?? matches[0];
-                }
-                if (!target) {
-                    continue;
-                }
-
-                if (target instanceof HTMLInputElement) {
-                    switch (target.type) {
-                        case "file":
-                            break;
-                        case "checkbox":
-                        case "radio":
-                            target.checked = snap.checked;
-                            if (snap.focus) {
-                                target.focus();
-                            }
-                            break;
-                        default:
-                            target.value = snap.value;
-                            if (snap.focus) {
-                                target.focus();
-                                restoreSelection(target, snap);
-                            }
-                            break;
+                    // Skip controls that were not replaced by the patch.
+                    if (snap.el.isConnected && snap.el.form === form) {
+                        continue;
                     }
-                } else if (target instanceof HTMLSelectElement) {
-                    if (target.multiple && snap.selectedValues) {
-                        const selected = new Set(snap.selectedValues);
-                        for (const opt of target.options) {
-                            opt.selected = selected.has(opt.value);
+
+                    const matches = formControls.filter((c) => c.name === snap.name);
+                    if (matches.length === 0) {
+                        continue;
+                    }
+
+                    let target: FormControl | undefined;
+                    if (snap.type === "checkbox" || snap.type === "radio") {
+                        target =
+                            matches.find(
+                                (m) =>
+                                    m instanceof HTMLInputElement &&
+                                    m.type === snap.type &&
+                                    m.value === snap.value,
+                            ) ?? (matches.length === 1 ? matches[0] : undefined);
+                    } else {
+                        target = matches[index] ?? matches[0];
+                    }
+                    if (!target) {
+                        continue;
+                    }
+
+                    if (target instanceof HTMLInputElement) {
+                        switch (target.type) {
+                            case "checkbox":
+                            case "radio":
+                                if (snap.checkedDirty) {
+                                    target.checked = snap.checked;
+                                }
+                                if (snap.focus) {
+                                    target.focus();
+                                }
+                                break;
+                            default:
+                                target.value = snap.value;
+                                if (snap.focus) {
+                                    target.focus();
+                                    restoreSelection(target, snap);
+                                }
+                                break;
+                        }
+                    } else if (target instanceof HTMLSelectElement) {
+                        if (target.multiple && snap.selectedValues) {
+                            const selected = new Set(snap.selectedValues);
+                            for (const opt of target.options) {
+                                opt.selected = selected.has(opt.value);
+                            }
+                        } else {
+                            target.value = snap.value;
+                        }
+                        if (snap.focus) {
+                            target.focus();
                         }
                     } else {
                         target.value = snap.value;
-                    }
-                    if (snap.focus) {
-                        target.focus();
-                    }
-                } else {
-                    target.value = snap.value;
-                    if (snap.focus) {
-                        target.focus();
-                        restoreSelection(target, snap);
+                        if (snap.focus) {
+                            target.focus();
+                            restoreSelection(target, snap);
+                        }
                     }
                 }
             }
+        } finally {
+            this.hydrating = false;
         }
     }
 

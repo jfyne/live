@@ -8,7 +8,13 @@ declare global {
     }
 }
 
+let booted = false;
+
 function boot(): void {
+    if (booted) {
+        return;
+    }
+    booted = true;
     if (window.Live !== undefined) {
         console.error("window.Live already defined");
         return;
@@ -17,8 +23,9 @@ function boot(): void {
     window.Live.init();
 }
 
-if (document.readyState !== "loading") {
+if (document.readyState === "complete") {
     boot();
 } else {
     document.addEventListener("DOMContentLoaded", boot, { once: true });
+    window.addEventListener("load", boot, { once: true });
 }

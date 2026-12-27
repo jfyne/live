@@ -38,7 +38,10 @@ test("UpdateURLParams updates history and notifies server", () => {
     const tracked: Array<{ ev: LiveEvent; el: HTMLElement }> = [];
     const sender = {
         send: (ev: LiveEvent) => sent.push(ev),
-        sendAndTrack: (ev: LiveEvent, el: HTMLElement) => tracked.push({ ev, el }),
+        sendAndTrack: (ev: LiveEvent, el: HTMLElement) => {
+            tracked.push({ ev, el });
+            return true;
+        },
     };
 
     UpdateURLParams("/items?page=2", undefined, sender);

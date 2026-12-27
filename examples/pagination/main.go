@@ -2,100 +2,144 @@ package main
 
 import (
 	"context"
+	_ "embed"
 	"fmt"
-	"html/template"
-	"log"
 	"log/slog"
 	"net/http"
 	"net/url"
+	"os"
+	"os/signal"
+	"slices"
+	"strconv"
+	"syscall"
 
 	"github.com/jfyne/live"
+	"github.com/jfyne/live/examples"
 )
 
 const (
-	nextPage = "next-page"
+	nextPage     = "next-page"
+	itemCount    = 100
+	itemsPerPage = 5
 )
 
+//go:embed view.html
+var viewHTML string
+
 type list struct {
-	Items []string
-	Page  int
+	Items      []string
+	Page       int
+	TotalPages int
 }
 
-func newList(s *live.Socket) *list {
-	l, ok := s.Assigns().(*list)
+func listFromSocket(s *live.Socket, totalPages int) list {
+	l, ok := s.Assigns().(list)
 	if !ok {
-		l = &list{
-			Items: []string{},
-			Page:  0,
-		}
+		return list{TotalPages: totalPages}
 	}
+	l.TotalPages = totalPages
 	return l
+}
+
+func (l list) HasPrev() bool {
+	return l.Page > 0
+}
+
+func (l list) HasNext() bool {
+	return l.Page+1 < l.TotalPages
+}
+
+func (l list) PrevPage() int {
+	if l.Page <= 0 {
+		return 0
+	}
+	return l.Page - 1
 }
 
 func (l list) NextPage() int {
 	return l.Page + 1
 }
 
-func main() {
-	t, err := template.ParseFiles("root.html", "pagination/view.html")
+func newItems(count int) []string {
+	items := make([]string, count)
+	for i := range count {
+		items[i] = fmt.Sprintf("This is item %d", i)
+	}
+	return items
+}
+
+// getPageOfItems returns a slice of items for the given zero-based page index.
+// In production this would query a service or database.
+func getPageOfItems(items []string, page int) []string {
+	if page < 0 {
+		return nil
+	}
+	start := page * itemsPerPage
+	if start >= len(items) {
+		return nil
+	}
+	end := min(start+itemsPerPage, len(items))
+	return slices.Clone(items[start:end])
+}
+
+func newHandler(items []string) (*live.Handler, error) {
+	t, err := examples.ParseTemplates(viewHTML)
 	if err != nil {
-		log.Fatal(err)
+		return nil, err
 	}
 
+	totalPages := (len(items) + itemsPerPage - 1) / itemsPerPage
 	h := live.NewHandler(live.WithTemplateRenderer(t))
 
-	// Set the mount function for this handler.
 	h.MountHandler = func(ctx context.Context, s *live.Socket) (any, error) {
-		return newList(s), nil
+		return listFromSocket(s, totalPages), nil
 	}
 
-	// Set the handle params function. This gets called after mount and contains the URL
-	// query string values in the params map. This will also get called whenever the query
-	// string is changed on the page.
+	// HandleParams runs after mount with URL query string parameters, and again
+	// whenever the query string changes on the page.
 	h.HandleParams(func(ctx context.Context, s *live.Socket, p live.Params) (any, error) {
-		l := newList(s)
+		l := listFromSocket(s, totalPages)
 		l.Page = p.Int("page")
-		l.Items = getPageOfItems(l.Page)
+		l.Items = getPageOfItems(items, l.Page)
 		return l, nil
 	})
 
-	// Alternative method to get to next page, using the server side Patch event.
+	// Alternative method to navigate using a server-side URL patch event.
 	h.HandleEvent(nextPage, func(ctx context.Context, s *live.Socket, p live.Params) (any, error) {
-		page := p.Int("page")
 		v := url.Values{}
-		v.Add("page", fmt.Sprintf("%d", page))
+		v.Set("page", strconv.Itoa(p.Int("page")))
 		s.PatchURL(v)
 		return s.Assigns(), nil
 	})
 
-	// Run the server.
-	http.Handle("/", live.NewHttpHandler(context.Background(), h))
-	http.Handle("/live.js", live.Javascript{})
-	http.Handle("/auto.js.map", live.JavascriptMap{})
-	slog.Info("server", "link", "http://localhost:8080")
-	http.ListenAndServe(":8080", nil)
+	return h, nil
 }
 
-// getPageOfItems in real life would be a service or a database call to get a
-// page.
-func getPageOfItems(page int) []string {
-	start := page * itemsPerPage
-	end := start + itemsPerPage
-	if start >= len(items) || end > len(items) {
-		return []string{}
+func newMux(ctx context.Context) (http.Handler, error) {
+	h, err := newHandler(newItems(itemCount))
+	if err != nil {
+		return nil, err
 	}
-	return items[start:end]
+	mux := http.NewServeMux()
+	mux.Handle("/", live.NewHttpHandler(ctx, h))
+	mux.Handle("/live.js", live.Javascript{})
+	mux.Handle("/auto.js.map", live.JavascriptMap{})
+	return mux, nil
 }
 
-const (
-	itemCount    = 100
-	itemsPerPage = 5
-)
+func run(ctx context.Context) error {
+	mux, err := newMux(ctx)
+	if err != nil {
+		return err
+	}
+	return examples.Serve(ctx, ":8080", mux)
+}
 
-var items []string
-
-func init() {
-	for i := 0; i < itemCount; i++ {
-		items = append(items, fmt.Sprintf("This is item %d", i))
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx); err != nil {
+		slog.Error("server error", "err", err)
+		os.Exit(1)
 	}
 }

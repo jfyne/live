@@ -110,6 +110,19 @@ test("replaces a different element that turns into a live-update container", () 
     expect(document.body.innerHTML).toEqual(`<ul live-update="append" _l_0_1_0=""><li _l_0_1_0_0="">a</li></ul>`);
 });
 
+test("skips patches for unanchored elements during sync", () => {
+    document.body.innerHTML = `<div id="unanchored">old</div>`;
+    Patch.setPage(`<html _l_0=""><head _l_0_0=""></head><body _l_0_1=""><div id="unanchored">old</div></body></html>`);
+    sync(`<div id="unanchored">new</div>`);
+    expect(document.body.innerHTML).toEqual(`<div id="unanchored">old</div>`);
+});
+
+test("syncs attribute changes and mixed text/element removals", () => {
+    show(`<p class="a" _l_0_1_0="">hello <b _l_0_1_0_1="">world</b></p>`);
+    sync(`<p class="b" _l_0_1_0="">goodbye</p>`);
+    expect(document.body.innerHTML).toEqual(`<p class="b" _l_0_1_0="">goodbye</p>`);
+});
+
 test("starts from the DOM when the page is not known", () => {
     const button = (n: number, text: string) => `<button live-click="x" _l_0_1_${n}="">${text}</button>`;
     show(button(0, "a") + button(1, "b"), false);

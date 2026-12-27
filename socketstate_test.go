@@ -40,3 +40,37 @@ func TestMemorySocketStateStore(t *testing.T) {
 		t.Error(fmt.Errorf("state should be clear: %w", err))
 	}
 }
+
+func TestMemorySocketStateStoreLifecycleAndExpiry(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	m := NewMemorySocketStateStore(ctx)
+
+	if err := m.Set("expiring", SocketState{Data: "v"}, -time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Get("expiring"); err != ErrNoState {
+		t.Errorf("expired Get err = %v, want ErrNoState", err)
+	}
+
+	if err := m.Set("keep", SocketState{Data: "ok"}, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Delete("keep"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Get("keep"); err != ErrNoState {
+		t.Errorf("deleted Get err = %v, want ErrNoState", err)
+	}
+
+	cancel()
+	<-m.done
+	if _, err := m.Get("keep"); err != ErrNoState {
+		t.Errorf("Get after cancel err = %v, want ErrNoState", err)
+	}
+	if err := m.Set("keep", SocketState{}, time.Second); err != context.Canceled {
+		t.Errorf("Set after cancel err = %v, want context.Canceled", err)
+	}
+	if err := m.Delete("keep"); err != context.Canceled {
+		t.Errorf("Delete after cancel err = %v, want context.Canceled", err)
+	}
+}

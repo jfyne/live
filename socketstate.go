@@ -29,6 +29,7 @@ type MemorySocketStateStore struct {
 	sets  chan mssSetop
 	dels  chan mssDelop
 	clean chan bool
+	done  chan struct{}
 }
 
 func NewMemorySocketStateStore(ctx context.Context) *MemorySocketStateStore {
@@ -38,6 +39,7 @@ func NewMemorySocketStateStore(ctx context.Context) *MemorySocketStateStore {
 		sets:             make(chan mssSetop),
 		dels:             make(chan mssDelop),
 		clean:            make(chan bool),
+		done:             make(chan struct{}),
 	}
 	go m.operate(ctx)
 	go m.janitor(ctx)
@@ -47,15 +49,21 @@ func NewMemorySocketStateStore(ctx context.Context) *MemorySocketStateStore {
 func (m *MemorySocketStateStore) Get(ID SocketID) (SocketState, error) {
 	op := mssGetop{
 		ID:   ID,
-		resp: make(chan SocketState),
-		err:  make(chan error),
+		resp: make(chan SocketState, 1),
+		err:  make(chan error, 1),
 	}
-	m.gets <- op
+	select {
+	case m.gets <- op:
+	case <-m.done:
+		return SocketState{}, ErrNoState
+	}
 	select {
 	case state := <-op.resp:
 		return state, nil
 	case err := <-op.err:
 		return SocketState{}, err
+	case <-m.done:
+		return SocketState{}, ErrNoState
 	}
 }
 
@@ -64,30 +72,42 @@ func (m *MemorySocketStateStore) Set(ID SocketID, state SocketState, ttl time.Du
 		ID:      ID,
 		State:   state,
 		StaleAt: time.Now().Add(ttl),
-		resp:    make(chan bool),
-		err:     make(chan error),
+		resp:    make(chan bool, 1),
+		err:     make(chan error, 1),
 	}
-	m.sets <- op
+	select {
+	case m.sets <- op:
+	case <-m.done:
+		return context.Canceled
+	}
 	select {
 	case <-op.resp:
 		return nil
 	case err := <-op.err:
 		return err
+	case <-m.done:
+		return context.Canceled
 	}
 }
 
 func (m *MemorySocketStateStore) Delete(ID SocketID) error {
 	op := mssDelop{
 		ID:   ID,
-		resp: make(chan bool),
-		err:  make(chan error),
+		resp: make(chan bool, 1),
+		err:  make(chan error, 1),
 	}
-	m.dels <- op
+	select {
+	case m.dels <- op:
+	case <-m.done:
+		return context.Canceled
+	}
 	select {
 	case <-op.resp:
 		return nil
 	case err := <-op.err:
 		return err
+	case <-m.done:
+		return context.Canceled
 	}
 }
 
@@ -121,12 +141,18 @@ type mssDelop struct {
 }
 
 func (m *MemorySocketStateStore) operate(ctx context.Context) {
+	if m.done != nil {
+		defer close(m.done)
+	}
 	store := map[SocketID]mss{}
 	for {
 		select {
 		case get := <-m.gets:
 			ss, ok := store[get.ID]
-			if !ok {
+			if !ok || !time.Now().Before(ss.stale) {
+				if ok {
+					delete(store, get.ID)
+				}
 				get.err <- ErrNoState
 			} else {
 				get.resp <- ss.state
@@ -157,10 +183,15 @@ func (m *MemorySocketStateStore) operate(ctx context.Context) {
 
 func (m *MemorySocketStateStore) janitor(ctx context.Context) {
 	janitor := time.NewTicker(m.janitorFrequency)
+	defer janitor.Stop()
 	for {
 		select {
 		case <-janitor.C:
-			m.clean <- true
+			select {
+			case m.clean <- true:
+			case <-ctx.Done():
+				return
+			}
 		case <-ctx.Done():
 			return
 		}

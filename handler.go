@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
+	"sync"
 )
 
 //var _ Handler = &BaseHandler{}
@@ -53,6 +55,7 @@ type Handler struct {
 	// Error is called when an error occurs during the mount and render
 	// stages of the handler lifecycle.
 	ErrorHandler ErrorHandler
+	mu           sync.RWMutex
 	// eventHandlers the map of client event handlers.
 	eventHandlers map[string]EventHandler
 	// selfHandlers the map of handler event handlers.
@@ -95,30 +98,47 @@ func NewHandler(configs ...HandlerConfig) *Handler {
 // HandleEvent handles an event that comes from the client. For example a click
 // from `live-click="myevent"`.
 func (h *Handler) HandleEvent(t string, handler EventHandler) {
+	h.mu.Lock()
 	h.eventHandlers[t] = handler
+	h.mu.Unlock()
 }
 
 // HandleSelf handles an event that comes from the server side socket. For example calling
 // h.Self(socket, msg) will be handled here.
 func (h *Handler) HandleSelf(t string, handler SelfHandler) {
+	h.mu.Lock()
 	h.selfHandlers[t] = handler
+	h.mu.Unlock()
 }
 
 // HandleParams handles a URL query parameter change. This is useful for handling
 // things like pagination, or some filtering.
 func (h *Handler) HandleParams(handler EventHandler) {
+	h.mu.Lock()
 	h.paramsHandlers = append(h.paramsHandlers, handler)
+	h.mu.Unlock()
+}
+
+func (h *Handler) getParamsHandlers() []EventHandler {
+	h.mu.RLock()
+	out := slices.Clone(h.paramsHandlers)
+	h.mu.RUnlock()
+	return out
 }
 
 func (h *Handler) getEvent(t string) (EventHandler, error) {
+	h.mu.RLock()
 	handler, ok := h.eventHandlers[t]
+	h.mu.RUnlock()
 	if !ok {
 		return nil, fmt.Errorf("no event handler for %s: %w", t, ErrNoEventHandler)
 	}
 	return handler, nil
 }
 func (h *Handler) getSelf(t string) (SelfHandler, error) {
+	h.mu.RLock()
 	handler, ok := h.selfHandlers[t]
+	h.mu.RUnlock()
 	if !ok {
 		return nil, fmt.Errorf("no self handler for %s: %w", t, ErrNoEventHandler)
 	}

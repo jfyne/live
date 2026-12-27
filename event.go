@@ -36,12 +36,15 @@ type Event struct {
 
 // Params extract params from inbound message.
 func (e Event) Params() (Params, error) {
-	if e.Data == nil {
+	if len(e.Data) == 0 {
 		return Params{}, nil
 	}
 	var p Params
 	if err := json.Unmarshal(e.Data, &p); err != nil {
 		return nil, ErrMessageMalformed
+	}
+	if p == nil {
+		return Params{}, nil
 	}
 	return p, nil
 }

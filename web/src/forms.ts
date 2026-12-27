@@ -60,7 +60,7 @@ export class Forms {
      */
     static hydrate() {
         Object.keys(this.formState).map((formID) => {
-            const form = document.querySelector(`#${formID}`);
+            const form = document.getElementById(formID);
             if (form === null) {
                 delete this.formState[formID];
                 return;
@@ -78,7 +78,7 @@ export class Forms {
                     case "file":
                         break;
                     case "checkbox":
-                        if (i.value === "on") {
+                        if (i.value === "on" || i.value === input.value) {
                             input.checked = true;
                         }
                         break;
@@ -103,6 +103,9 @@ export class Forms {
             switch (true) {
                 case value instanceof File:
                     const file = value as File;
+                    if (file.name === "" && file.size === 0) {
+                        break;
+                    }
                     const fi = {
                         name: file.name,
                         type: file.type,
@@ -142,7 +145,7 @@ export class Forms {
         const formData = new FormData(form);
         let hasFiles = false;
         formData.forEach((value) => {
-            if(value instanceof File) {
+            if (value instanceof File && (value.name !== "" || value.size > 0)) {
                 hasFiles = true;
             }
         });

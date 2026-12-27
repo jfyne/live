@@ -29,6 +29,9 @@ func renderSocket(ctx context.Context, e *Engine, s *Socket) (*html.Node, error)
 	if err != nil {
 		return nil, fmt.Errorf("render error: %w", err)
 	}
+	if output == nil {
+		return nil, fmt.Errorf("render error: nil reader")
+	}
 	render, err := html.Parse(output)
 	if err != nil {
 		return nil, fmt.Errorf("html parse error: %w", err)
@@ -41,7 +44,9 @@ func renderSocket(ctx context.Context, e *Engine, s *Socket) (*html.Node, error)
 			return nil, fmt.Errorf("diff error: %w", err)
 		}
 		if len(patches) != 0 {
-			s.Send(EventPatch, patches)
+			if err := s.Send(EventPatch, patches); err != nil {
+				return nil, fmt.Errorf("send patch error: %w", err)
+			}
 		}
 	} else {
 		anchorTree(render, newAnchorGenerator())
@@ -50,7 +55,9 @@ func renderSocket(ctx context.Context, e *Engine, s *Socket) (*html.Node, error)
 			if err := html.Render(&page, render); err != nil {
 				return nil, fmt.Errorf("html render error: %w", err)
 			}
-			s.Send(EventPatch, []Patch{{Action: Sync, HTML: page.String()}})
+			if err := s.Send(EventPatch, []Patch{{Action: Sync, HTML: page.String()}}); err != nil {
+				return nil, fmt.Errorf("send sync patch error: %w", err)
+			}
 		}
 	}
 

@@ -11,7 +11,12 @@ import (
 // Template functions
 // - "Event" takes an event string and scopes it for the component.
 func HTML(layout string, c *Component) RenderFunc {
-	t := template.Must(template.New("").Funcs(templateFuncs(c)).Parse(layout))
+	t, err := template.New("").Funcs(templateFuncs(c)).Parse(layout)
+	if err != nil {
+		return RenderFunc(func(w io.Writer) error {
+			return err
+		})
+	}
 	return RenderFunc(func(w io.Writer) error {
 		if err := t.Execute(w, c.State); err != nil {
 			return err

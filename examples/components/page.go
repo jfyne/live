@@ -4,12 +4,15 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"slices"
+	"strings"
 
-	"github.com/jfyne/live"
-	"github.com/jfyne/live/page"
 	g "github.com/maragudk/gomponents"
 	c "github.com/maragudk/gomponents/components"
 	h "github.com/maragudk/gomponents/html"
+
+	"github.com/jfyne/live"
+	"github.com/jfyne/live/page"
 )
 
 const (
@@ -36,39 +39,37 @@ func newPageState(title string) *PageState {
 func pageRegister(c *page.Component) error {
 	// Handler for the timezone entry validation.
 	c.HandleEvent(validateTZ, func(_ context.Context, p live.Params) (any, error) {
-		// Get the current page component state.
-		state, _ := c.State.(*PageState)
-
-		// Get the tz coming from the form.
-		tz := p.String("tz")
-
-		// Try to make a new ClockState, this will return an error if the
-		// timezone is not real.
-		if _, err := NewClockState(tz); err != nil {
-			state.ValidationError = fmt.Sprintf("Timezone %s does not exist", tz)
-			return state, nil
+		state, ok := c.State.(*PageState)
+		if !ok {
+			return nil, fmt.Errorf("unexpected page state: %T", c.State)
+		}
+		next := &PageState{
+			Title:  state.Title,
+			Clocks: slices.Clone(state.Clocks),
 		}
 
-		// If there was no error loading the clock state reset the
-		// validation error.
-		state.ValidationError = ""
-
-		return state, nil
+		tz := strings.TrimSpace(p.String("tz"))
+		if _, err := NewClockState(tz); err != nil {
+			next.ValidationError = fmt.Sprintf("Timezone %s does not exist", tz)
+			return next, nil
+		}
+		return next, nil
 	})
 
 	// Handler for adding a timezone.
-	c.HandleEvent(addTime, func(_ context.Context, p live.Params) (any, error) {
-		// Get the current page component state.
-		state, _ := c.State.(*PageState)
-
-		// Get the timezone sent from the form input.
-		tz := p.String("tz")
+	c.HandleEvent(addTime, func(ctx context.Context, p live.Params) (any, error) {
+		state, ok := c.State.(*PageState)
+		if !ok {
+			return nil, fmt.Errorf("unexpected page state: %T", c.State)
+		}
+		tz := strings.TrimSpace(p.String("tz"))
 		if tz == "" {
 			return state, nil
 		}
 
-		// Use the page.Init function to create a new clock, register it and mount it.
-		clock, err := page.Init(context.Background(), func() (*page.Component, error) {
+		// Use ctx so the dynamically mounted clock stops ticking when the
+		// websocket disconnects.
+		clock, err := page.Init(ctx, func() (*page.Component, error) {
 			// Each clock requires its own unique stable ID. Events for each clock can then find
 			// their own component.
 			return NewClock(fmt.Sprintf("clock-%d", len(state.Clocks)+1), c.Handler, c.Socket, tz)
@@ -77,11 +78,11 @@ func pageRegister(c *page.Component) error {
 			return state, err
 		}
 
-		// Update the page state with the new clock.
-		state.Clocks = append(state.Clocks, clock)
-
-		// Return the state to have it persisted.
-		return state, nil
+		next := &PageState{
+			Title:  state.Title,
+			Clocks: append(slices.Clone(state.Clocks), clock),
+		}
+		return next, nil
 	})
 
 	return nil
@@ -90,7 +91,6 @@ func pageRegister(c *page.Component) error {
 // pageMount initialise the page component.
 func pageMount(title string) page.MountHandler {
 	return func(_ context.Context, c *page.Component) error {
-		// Create a new page state.
 		c.State = newPageState(title)
 		return nil
 	}
@@ -117,7 +117,7 @@ func pageRender(w io.Writer, cmp *page.Component) error {
 			h.H1(g.Text("World Clocks")),
 			h.Form(
 				h.ID("tz-form"),
-				g.Attr("live-change", cmp.Event(validateTZ)), // c.Event scopes the events to this component.
+				g.Attr("live-change", cmp.Event(validateTZ)), // cmp.Event scopes the events to this component.
 				g.Attr("live-submit", cmp.Event(addTime)),
 				h.Div(
 					h.P(g.Text("Try Europe/London or America/New_York")),

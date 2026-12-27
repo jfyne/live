@@ -55,6 +55,10 @@ func mapInt(p map[string]any, key string) int {
 	switch out := v.(type) {
 	case int:
 		return out
+	case int32:
+		return int(out)
+	case int64:
+		return int(out)
 	case string:
 		i, err := strconv.Atoi(out)
 		if err != nil {
@@ -65,6 +69,32 @@ func mapInt(p map[string]any, key string) int {
 		return int(out)
 	case float64:
 		return int(out)
+	}
+	return 0
+}
+
+func mapInt64(p map[string]any, key string) int64 {
+	v, ok := p[key]
+	if !ok {
+		return 0
+	}
+	switch out := v.(type) {
+	case int64:
+		return out
+	case int:
+		return int64(out)
+	case int32:
+		return int64(out)
+	case string:
+		i, err := strconv.ParseInt(out, 10, 64)
+		if err != nil {
+			return 0
+		}
+		return i
+	case float32:
+		return int64(out)
+	case float64:
+		return int64(out)
 	}
 	return 0
 }
@@ -84,6 +114,8 @@ func mapFloat32(p map[string]any, key string) float32 {
 		return out
 	case float64:
 		return float32(out)
+	case int:
+		return float32(out)
 	case string:
 		f, err := strconv.ParseFloat(out, 32)
 		if err != nil {
@@ -97,6 +129,9 @@ func mapFloat32(p map[string]any, key string) float32 {
 // NewParamsFromRequest helper to generate Params from an http request.
 func NewParamsFromRequest(r *http.Request) Params {
 	out := Params{}
+	if r == nil || r.URL == nil {
+		return out
+	}
 	values := r.URL.Query()
 	for k, v := range values {
 		if len(v) == 1 {

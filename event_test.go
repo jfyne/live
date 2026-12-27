@@ -19,4 +19,22 @@ func TestEventParams(t *testing.T) {
 	if err != ErrMessageMalformed {
 		t.Error("expected ErrMessageMalformed, got", err)
 	}
+
+	e.Data = []byte{}
+	p, err = e.Params()
+	if err != nil || p == nil || len(p) != 0 {
+		t.Errorf("empty data Params() = (%v, %v), want empty non-nil map", p, err)
+	}
+
+	e.Data = []byte("null")
+	p, err = e.Params()
+	if err != nil || p == nil || len(p) != 0 {
+		t.Errorf("null data Params() = (%v, %v), want empty non-nil map", p, err)
+	}
+
+	e.Data = []byte(`{"a":"b"}`)
+	p, err = e.Params()
+	if err != nil || p.String("a") != "b" {
+		t.Errorf("valid Params() = (%v, %v)", p, err)
+	}
 }

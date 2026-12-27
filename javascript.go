@@ -22,7 +22,7 @@ type Javascript struct {
 
 // ServeHTTP.
 func (j Javascript) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	w.Header().Add("Content-Type", "text/javascript")
+	w.Header().Set("Content-Type", "text/javascript")
 	w.Write(JS)
 }
 
@@ -32,6 +32,6 @@ type JavascriptMap struct {
 
 // ServeHTTP.
 func (j JavascriptMap) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	w.Header().Add("Content-Type", "application/json")
+	w.Header().Set("Content-Type", "application/json")
 	w.Write(JSMap)
 }

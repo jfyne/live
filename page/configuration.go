@@ -39,6 +39,16 @@ func WithRender(fn RenderHandler) ComponentConfig {
 // WithComponentMount set the live.Handler to mount the root component.
 func WithComponentMount(construct ComponentConstructor) live.HandlerConfig {
 	return func(h *live.Handler) error {
+		prevUnmount := h.UnmountHandler
+		h.UnmountHandler = func(s *live.Socket) error {
+			if s != nil {
+				unregisterSocket(h, s.ID())
+			}
+			if prevUnmount != nil {
+				return prevUnmount(s)
+			}
+			return nil
+		}
 		h.MountHandler = func(ctx context.Context, s *live.Socket) (any, error) {
 			root, err := construct(ctx, h, s)
 			if err != nil {

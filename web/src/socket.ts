@@ -20,6 +20,8 @@ export interface SocketCallbacks {
     onReconnected?: () => void;
     /** A reply about a file being uploaded over the websocket. */
     onUpload?: (ev: LiveEvent) => void;
+    /** The server acked the event with ev.id. */
+    onAck?: (ev: LiveEvent) => void;
     /** The connection closed, was replaced, or the socket was closed. */
     onConnectionLost?: () => void;
 }
@@ -380,6 +382,7 @@ export class Socket {
      * Complete the loop for an outstanding tracked event when ack arrives.
      */
     public ack(e: LiveEvent): void {
+        this.callbacks.onAck?.(e);
         const entry = this.trackedEvents.get(e.id);
         if (!entry) {
             return;

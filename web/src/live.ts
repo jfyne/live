@@ -76,6 +76,9 @@ export class Live {
                 onUpload: (ev) => {
                     uploader.handle(ev.data);
                 },
+                onAck: (ev) => {
+                    uploader.submitAcked(ev.id);
+                },
                 onConnectionLost: () => {
                     uploader.connectionLost();
                 },

@@ -645,13 +645,16 @@ accepts its writes. Store errors are logged; the client is only told that the up
 
 When an upload fails (a refused file, a lost connection, or a server that does not take uploads) the client sends
 no submit event, removes the form's `live-submit-loading` class, logs the error and dispatches a bubbling
-`live:uploaderror` event from the form with `detail.error`:
+`live:uploaderror` event from the form with `detail.error`. The same happens when the server refuses a submit
+because one of its files is gone, for example after the selection changed while the files uploaded:
 
 ```js
 document.addEventListener("live:uploaderror", (e) => alert(e.detail.error));
 ```
 
-A second submit of a form while its files upload is ignored.
+A second submit of a form while its files upload is ignored. The submit is sent with the action and values the form
+had when it was submitted, even if a render changes the form meanwhile. A refused file keeps its error in
+`.Uploads` until the next selection or upload, while the rest of its batch is removed.
 
 ### Protocol
 
@@ -660,17 +663,28 @@ and the `@jfyne/live` client must be upgraded together. For custom clients, the 
 
 1. The `connect` event carries `{"uploads":{"chunk":N}}` when the server takes uploads.
 2. The client sends `{"t":"live:upload","d":{"op":"start","files":[{"ref":1,"field":"photos","name":"a.png","size":1234,"type":"image/png"}]}}`.
-   `ref` is a non-zero `uint32` the client picks, unique among its uploads in flight. A `start` replaces earlier
-   entries of the fields it names. The server checks `MaxFiles`, `MaxSize`, `MaxUploadSize`, and `Accept` against
-   the claimed `type` when the config has no `DetectContentType`; it does not reply for a file it accepts, and
-   replies `{"ref":1,"error":"..."}` for a file it refuses.
+   `ref` is a non-zero `uint32` the client picks, unique among its uploads in flight; reusing the ref of a finished
+   file retires it, so a ref only ever names the latest file. A `start` replaces earlier entries of the fields it
+   names. The server checks `MaxFiles`, `MaxSize`, `MaxUploadSize`, and `Accept` against the claimed `type` when
+   the config has no `DetectContentType`; it does not reply for a file it accepts, and replies
+   `{"ref":1,"error":"..."}` for a file it refuses. Files for fields without an `UploadConfig` are refused and not
+   kept.
 3. It sends each file as binary frames: the file's `ref` as a big-endian `uint32`, followed by at most `N` bytes.
+   The client keeps at most four frames unacked.
 4. The server replies to every frame with `{"t":"live:upload","d":{"ref":1,"bytes":n}}`, where `n` is the total
    received so far, adding `"done":true` to the reply for the frame that completes the file. An empty file is
    `done` straight after `start`. Refused content gets `{"ref":1,"error":"..."}`.
-5. After every file is `done`, the client sends the form's submit event. `{"op":"cancel","refs":[1]}` abandons files,
-   finished ones included. The server also answers `{"ref":1,"error":"..."}` when it drops a file the client is
-   still sending, for example because a validation no longer lists it, or a frame arrives for a ref it does not know.
+5. After every file is `done`, the client sends the form's submit event with the refs of its files:
+   `{"t":"save","i":7,"d":{...},"u":[1]}`. The server runs it only if every one of those files is still staged;
+   otherwise it sends `{"t":"live:upload","d":{"submit":7,"error":"..."}}`, drops the rest of the batch, and acks
+   the event without running it.
+
+`{"op":"cancel","refs":[1]}` abandons files, finished ones included; a file the server refused keeps its entry, and
+its error, without the ref. A cancel, or a `start` that replaces a field, interrupts a store call for those files as
+soon as it arrives, ahead of the events queued before it. The server also answers `{"ref":1,"error":"..."}` when it
+drops a file the client sent, for example because a validation no longer lists it, or a frame arrives for a ref it
+does not know. While the event queue stays full and a store call holds it up for 30 seconds, the server interrupts
+the files being received.
 
 `live:upload` is a reserved event name.
 

@@ -378,11 +378,13 @@ export class Events {
         );
     }
 
-    private sendTracked(el: HTMLElement, attr: string, ev: LiveEvent): void {
+    private sendTracked(el: HTMLElement, attr: string, ev: LiveEvent): boolean {
         this.trackLoading(el, attr);
         if (!this.transport.sendAndTrack(ev, el)) {
             el.dispatchEvent(new Event("ack"));
+            return false;
         }
+        return true;
     }
 
     private sendElementEvent(el: HTMLElement, attr: string, params: Params): void {
@@ -465,9 +467,15 @@ export class Events {
      * and the server renders the reason for a refused file into its uploads.
      */
     private uploadFiles(form: HTMLFormElement, params: Params): void {
+        // The action and values the form had when it was submitted: a patch
+        // may change the form while its files upload.
+        const action = form.getAttribute("live-submit");
         const vals: Params = { ...params, ...Forms.serialize(form) };
         const files = Forms.files(form);
         const status = this.uploader?.status() ?? "unsupported";
+        if (action === null) {
+            return;
+        }
         if (this.uploader === undefined || status !== "ready") {
             this.uploadFailed(
                 form,
@@ -495,17 +503,27 @@ export class Events {
         if (id !== "") {
             this.uploadingIDs.add(id);
         }
+        const uploader = this.uploader;
         form.classList.add("live-submit-loading");
-        this.uploader
+        uploader
             .upload(files, this.signal)
             .then(
-                () => {
+                (refs) => {
                     finish();
                     const target = current();
                     if (target !== form) {
                         form.classList.remove("live-submit-loading");
                     }
-                    this.sendSubmitValues(target, vals);
+                    const ev = new LiveEvent(action, vals, LiveEvent.GetID());
+                    ev.uploads = refs;
+                    // The server refuses the submit, before acking it, when
+                    // a file it was sent with is no longer staged.
+                    uploader.watchSubmit(ev.id, (err) => {
+                        this.uploadFailed(target, err);
+                    });
+                    if (!this.sendTracked(target, "live-submit", ev)) {
+                        uploader.submitAcked(ev.id);
+                    }
                 },
                 (err: unknown) => {
                     finish();

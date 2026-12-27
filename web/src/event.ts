@@ -26,6 +26,8 @@ export class LiveEvent {
     public typ: string;
     public id: number;
     public data: unknown;
+    /** Refs of the uploaded files a submit expects the server to hold. */
+    public uploads: number[] | undefined;
     private static sequence = 1;
 
     constructor(typ: string, data: unknown, id = 0) {
@@ -45,11 +47,15 @@ export class LiveEvent {
      * Convert the event into its wire format.
      */
     public serialize(): string {
-        return JSON.stringify({
+        const wire: { t: string; i: number; d: unknown; u?: number[] } = {
             t: this.typ,
             i: this.id,
             d: this.data,
-        });
+        };
+        if (this.uploads !== undefined && this.uploads.length > 0) {
+            wire.u = this.uploads;
+        }
+        return JSON.stringify(wire);
     }
 
     /**

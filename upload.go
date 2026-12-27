@@ -141,6 +141,8 @@ type Upload struct {
 	Errors       []error
 	Progress     float32
 
+	// id identifies the entry, and the copies Socket.Uploads makes of it.
+	id uint64
 	// key finds the committed file in store.
 	key   string
 	store UploadStore
@@ -270,7 +272,17 @@ type ConsumeHandler func(u *Upload) error
 // errors are returned instead. All entries for name are cleared.
 func ConsumeUploads(s *Socket, name string, ch ConsumeHandler) []error {
 	errs := []error{}
-	for _, u := range s.detachUploads(name) {
+	list := s.detachUploads(name)
+	// The entries are no longer the socket's: should the handler panic, the
+	// files it has not been through are removed here.
+	i := 0
+	defer func() {
+		for ; i < len(list); i++ {
+			removeStored(list[i])
+		}
+	}()
+	for ; i < len(list); i++ {
+		u := list[i]
 		switch {
 		case len(u.Errors) > 0:
 			errs = append(errs, u.Errors...)

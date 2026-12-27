@@ -463,12 +463,18 @@ async function flush(): Promise<void> {
 function mockUploader(status: string): {
     uploader: Uploader;
     calls: Array<Array<{ field: string; file: File }>>;
-    settle: { resolve: () => void; reject: (err: Error) => void };
+    settle: { resolve: (refs?: number[]) => void; reject: (err: Error) => void };
+    watched: Map<number, (err: Error) => void>;
 } {
     const calls: Array<Array<{ field: string; file: File }>> = [];
+    const watched = new Map<number, (err: Error) => void>();
     const out = {
         calls,
-        settle: { resolve: () => {}, reject: () => {} },
+        watched,
+        settle: {
+            resolve: (_refs?: number[]) => {},
+            reject: (_err: Error) => {},
+        },
         uploader: undefined as unknown as Uploader,
     };
     out.uploader = {
@@ -476,9 +482,15 @@ function mockUploader(status: string): {
         upload: (files: Array<{ field: string; file: File }>, signal?: AbortSignal) => {
             assert.ok(signal instanceof AbortSignal);
             calls.push(files);
-            return new Promise<void>((resolve, reject) => {
-                out.settle = { resolve, reject };
+            return new Promise<number[]>((resolve, reject) => {
+                out.settle = { resolve: (refs) => resolve(refs ?? [1]), reject };
             });
+        },
+        watchSubmit: (id: number, onRefused: (err: Error) => void) => {
+            watched.set(id, onRefused);
+        },
+        submitAcked: (id: number) => {
+            watched.delete(id);
         },
     } as unknown as Uploader;
     return out;
@@ -558,7 +570,7 @@ test("live-submit uploads files before sending submit with the values from submi
     assert.equal(m.calls.length, 3);
 });
 
-test("a form replaced by a patch while its files upload stays guarded and gets the submit", async (t) => {
+test("a form replaced by a patch while its files upload stays guarded and gets the submit it was submitted with", async (t) => {
     const { transport, tracked } = makeTransport();
     const abort = new AbortController();
     t.after(() => abort.abort());
@@ -579,8 +591,8 @@ test("a form replaced by a patch while its files upload stays guarded and gets t
     old.dispatchEvent(new Event("submit", { cancelable: true, bubbles: true }));
     assert.equal(m.calls.length, 1);
 
-    // A progress render replaces the form.
-    document.body.innerHTML = `<form id="f" live-submit="save"><input type="file" name="photos"></form>`;
+    // A render replaces the form, with another action.
+    document.body.innerHTML = `<form id="f" live-submit="publish"><input type="file" name="photos"></form>`;
     events.rewire();
     const replaced = document.getElementById("f") as HTMLFormElement;
     assert.notEqual(replaced, old);
@@ -589,10 +601,31 @@ test("a form replaced by a patch while its files upload stays guarded and gets t
     assert.equal(m.calls.length, 1);
     assert.equal(tracked.length, 0);
 
-    m.settle.resolve();
+    m.settle.resolve([7, 8]);
     await flush();
     assert.equal(tracked.length, 1);
     assert.equal(tracked[0].el, replaced);
+    assert.equal(tracked[0].ev.typ, "save");
+    assert.deepEqual(tracked[0].ev.uploads, [7, 8]);
+    assert.ok(m.watched.has(tracked[0].ev.id));
+    assert.equal(old.classList.contains("live-submit-loading"), false);
+    replaced.dispatchEvent(new Event("ack"));
+    assert.equal(replaced.classList.contains("live-submit-loading"), false);
+
+    // A form whose live-submit binding is gone by then still gets the
+    // submit it was submitted with, and its loading state clears on the ack.
+    tracked.length = 0;
+    replaced.dispatchEvent(new Event("submit", { cancelable: true, bubbles: true }));
+    document.body.innerHTML = `<form id="f"><input type="file" name="photos"></form>`;
+    events.rewire();
+    const unbound = document.getElementById("f") as HTMLFormElement;
+    m.settle.resolve([9]);
+    await flush();
+    assert.equal(tracked.length, 1);
+    assert.equal(tracked[0].ev.typ, "publish");
+    assert.equal(tracked[0].el, unbound);
+    unbound.dispatchEvent(new Event("ack"));
+    assert.equal(unbound.classList.contains("live-submit-loading"), false);
 });
 
 test("live-submit does not send files when the server cannot take them yet or at all", (t) => {
@@ -687,10 +720,37 @@ test("Live uploads a form's files over its websocket, then submits; a lost conne
 
     message("live:upload", { ref, bytes: 4, done: true });
     await flush();
-    const submit = JSON.parse(ws.sent[ws.sent.length - 1]) as { t: string; d: { title: string } };
+    const submit = JSON.parse(ws.sent[ws.sent.length - 1]) as {
+        t: string;
+        i: number;
+        d: { title: string };
+        u: number[];
+    };
     assert.equal(submit.t, "save");
     assert.equal(submit.d.title, "hi");
-    form.dispatchEvent(new Event("ack"));
+    assert.deepEqual(submit.u, [ref]);
+    ws.emit("message", { data: JSON.stringify({ t: "ack", i: submit.i }) });
+    assert.equal(form.classList.contains("live-submit-loading"), false);
+
+    // The server refuses a submit whose file it no longer holds, then acks
+    // it: the form is told, and its loading state clears.
+    const failures: string[] = [];
+    form.addEventListener("live:uploaderror", (e) => {
+        failures.push((e as CustomEvent<{ error: string }>).detail.error);
+    });
+    form.dispatchEvent(new Event("submit", { cancelable: true, bubbles: true }));
+    const start2 = JSON.parse(ws.sent[ws.sent.length - 1]) as {
+        d: { files: Array<{ ref: number }> };
+    };
+    await flush();
+    message("live:upload", { ref: start2.d.files[0].ref, bytes: 4, done: true });
+    await flush();
+    const submit2 = JSON.parse(ws.sent[ws.sent.length - 1]) as { t: string; i: number };
+    assert.equal(submit2.t, "save");
+    message("live:upload", { submit: submit2.i, error: "pic.png: upload cancelled" });
+    ws.emit("message", { data: JSON.stringify({ t: "ack", i: submit2.i }) });
+    assert.deepEqual(failures, ["pic.png: upload cancelled"]);
+    assert.equal(form.classList.contains("live-submit-loading"), false);
 
     // A lost connection fails the next upload and clears the form.
     form.dispatchEvent(new Event("submit", { cancelable: true, bubbles: true }));

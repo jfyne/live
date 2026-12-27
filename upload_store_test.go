@@ -28,8 +28,9 @@ type memStore struct {
 	// openDeadline records whether Open's context had a deadline.
 	openDeadline []bool
 
-	// createErr fails Create.
-	createErr error
+	// createErr fails Create, createPanic makes it panic.
+	createErr   error
+	createPanic string
 	// blockWrites makes Write wait for its context, and reports on
 	// writing when it starts.
 	blockWrites bool
@@ -44,6 +45,9 @@ func (m *memStore) Create(ctx context.Context, info UploadInfo) (UploadWriter, e
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.creates = append(m.creates, info)
+	if m.createPanic != "" {
+		panic(m.createPanic)
+	}
 	if m.createErr != nil {
 		return nil, m.createErr
 	}

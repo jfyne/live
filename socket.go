@@ -266,8 +266,14 @@ type Socket struct {
 	uploadRefs map[uint32]*wsUpload
 	// uploadsClosed is set once the socket is deleted, after which no file
 	// is staged.
-	uploadsClosed    bool
-	uploadLastRender time.Time
+	uploadsClosed bool
+	// uploadSeq numbers upload entries.
+	uploadSeq uint64
+	// uploadIntentRefs and uploadIntentFields count the cancels and
+	// replacing starts read from the websocket and not handled yet.
+	uploadIntentRefs   map[uint32]int
+	uploadIntentFields map[string]int
+	uploadLastRender   time.Time
 
 	mailbox          actorMailbox
 	useActor         atomic.Bool

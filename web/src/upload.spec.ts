@@ -141,6 +141,50 @@ test("the ack window bounds a whole batch of small files", async () => {
     assert.equal(frames.length, 8);
 });
 
+test("the ack window counts frames, so tiny files cannot flood the connection", async () => {
+    const { transport, sent, frames } = makeTransport();
+    const uploader = new Uploader(transport);
+    // 20 bytes in all: a window counted in bytes would send every frame.
+    const files = Array.from({ length: 10 }, (_, i) => ({
+        field: "docs",
+        file: new File(["hi"], `f${i}`),
+    }));
+    const p = uploader.upload(files);
+    await settle();
+    assert.equal(frames.length, 4);
+    const all = refs(sent[0]);
+    // A partial ack of the batch opens the window by as many frames.
+    uploader.handle({ ref: all[0], bytes: 2, done: true });
+    await settle();
+    assert.equal(frames.length, 5);
+    for (const ref of all.slice(1)) {
+        uploader.handle({ ref, bytes: 2, done: true });
+        await settle();
+    }
+    // The refs resolve in the order the files were given, for the submit.
+    assert.deepEqual(await p, all);
+    assert.equal(frames.length, 10);
+});
+
+test("a refused submit is reported to its watcher, and an acked one is forgotten", () => {
+    const { transport } = makeTransport();
+    const uploader = new Uploader(transport);
+    const refused: string[] = [];
+    uploader.watchSubmit(7, (err) => refused.push(err.message));
+    uploader.watchSubmit(8, (err) => refused.push(err.message));
+    uploader.submitAcked(8);
+    uploader.handle({ submit: 8, error: "late" });
+    uploader.handle({ submit: 7, error: "a.png: upload cancelled" });
+    uploader.handle({ submit: 7, error: "again" });
+    assert.deepEqual(refused, ["a.png: upload cancelled"]);
+
+    // A lost connection forgets every watch: its submits are never answered.
+    uploader.watchSubmit(9, (err) => refused.push(err.message));
+    uploader.connectionLost();
+    uploader.handle({ submit: 9, error: "after reconnect" });
+    assert.equal(refused.length, 1);
+});
+
 test("a refused file rejects the upload, stops sending and cancels the whole batch", async () => {
     const { transport, sent, frames } = makeTransport();
     const uploader = new Uploader(transport);

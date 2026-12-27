@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,6 +33,10 @@ type uploadServer struct {
 	url     string
 	staging string
 
+	// gate holds the "block" event's handler until it is closed.
+	gate  chan struct{}
+	saves atomic.Int32
+
 	mu       sync.Mutex
 	consumed map[string][]byte
 	errs     []error
@@ -38,7 +44,7 @@ type uploadServer struct {
 
 func newUploadServer(t *testing.T, configs ...EngineConfig) *uploadServer {
 	t.Helper()
-	us := &uploadServer{staging: t.TempDir(), consumed: map[string][]byte{}}
+	us := &uploadServer{staging: t.TempDir(), consumed: map[string][]byte{}, gate: make(chan struct{})}
 	h := staticHandler()
 	h.MountHandler = func(_ context.Context, s *Socket) (any, error) {
 		s.AllowUploads(&UploadConfig{
@@ -57,7 +63,15 @@ func newUploadServer(t *testing.T, configs ...EngineConfig) *uploadServer {
 		ValidateUploads(s, p)
 		return nil, nil
 	})
+	h.HandleEvent("block", func(ctx context.Context, _ *Socket, _ Params) (any, error) {
+		select {
+		case <-us.gate:
+		case <-ctx.Done():
+		}
+		return nil, nil
+	})
 	h.HandleEvent("save", func(_ context.Context, s *Socket, _ Params) (any, error) {
+		us.saves.Add(1)
 		for _, field := range []string{"photos", "docs"} {
 			errs := ConsumeUploads(s, field, func(u *Upload) error {
 				f, err := u.File()
@@ -733,8 +747,20 @@ func TestWebsocketUploadReviewRegressions(t *testing.T) {
 		if r := readReplyFor(t, conn, 400); !strings.Contains(r.Error, ErrUploadNotFound.Error()) {
 			t.Fatalf("reply %+v, want not found", r)
 		}
-		if got := sock.Uploads()["avatar"]; len(got) != 1 || !errors.Is(got[0].Errors[0], ErrUploadNotFound) {
-			t.Fatalf("avatar entries %+v, want an error entry", got)
+		// Refusals for unknown fields keep no state, however many arrive.
+		for i := range 8 {
+			ref := uint32(410 + i)
+			sendUploadControl(t, conn, uploadControl{Op: "start", Files: []uploadStartFile{
+				{Ref: ref, Field: fmt.Sprintf("unknown-%d", i), Name: "x", Size: 3},
+			}})
+			if r := readReplyFor(t, conn, ref); !strings.Contains(r.Error, ErrUploadNotFound.Error()) {
+				t.Fatalf("reply %+v, want not found", r)
+			}
+		}
+		for field := range sock.Uploads() {
+			if field == "avatar" || strings.HasPrefix(field, "unknown-") {
+				t.Fatalf("uploads kept unknown field %q", field)
+			}
 		}
 	})
 

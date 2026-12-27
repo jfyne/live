@@ -55,9 +55,15 @@ func cloneUpload(u *Upload) *Upload {
 	return &clone
 }
 
-// AssignUpload sets uploads to this socket. An upload replaces the entry with
-// the same name, whose staged file is removed unless upload is a copy of it,
-// as Uploads returns.
+// AssignUpload sets uploads to this socket.
+//
+// An upload that is a copy of an entry, as Uploads returns, replaces that
+// entry and keeps its file: what the server knows of the file (its stored
+// content, progress, size and detected type) stays as it is now, so a stale
+// copy cannot undo a finished upload. Its Name, Errors and LastModified are
+// taken from upload. A copy of an entry that no longer exists, or an upload
+// made by the application, replaces the entry with the same name, whose file
+// is removed.
 func (s *Socket) AssignUpload(config string, upload *Upload) {
 	var dropped []*Upload
 	var writers []*wsUpload
@@ -65,37 +71,86 @@ func (s *Socket) AssignUpload(config string, upload *Upload) {
 	if s.uploads == nil {
 		s.uploads = map[string][]*Upload{}
 	}
-	if _, ok := s.uploads[config]; !ok {
-		s.uploads[config] = []*Upload{}
+	list := s.uploads[config]
+	if idx := uploadIndex(list, upload); idx >= 0 {
+		cur := list[idx]
+		if cur != upload {
+			upload.adoptFile(cur)
+			if w, ok := s.uploadRefs[cur.ref]; ok && cur.ref != 0 && w.upload == cur {
+				w.upload = upload
+			}
+			list[idx] = upload
+		}
+		s.uploadMu.Unlock()
+		return
 	}
+	if upload.id != 0 {
+		// A copy of an entry that is gone: its file is not its own.
+		upload.releaseFile()
+	}
+	upload.id = s.nextUploadIDLocked()
 	replaced := false
 	if upload.Name != "" {
-		for idx, u := range s.uploads[config] {
-			if u.Name == upload.Name {
-				s.uploads[config][idx] = upload
-				switch {
-				case u == upload:
-				case u.ref != 0 && u.ref == upload.ref:
-					// A copy of a file being received: it keeps receiving.
-					if w, ok := s.uploadRefs[u.ref]; ok && w.upload == u {
-						w.upload = upload
-					}
-				case u.key != "" && u.key == upload.key:
-					// A copy of a staged file: it keeps the file.
-				default:
-					dropped = append(dropped, u)
-					writers = s.detachWritersLocked(dropped)
-				}
-				replaced = true
-				break
+		for idx, u := range list {
+			if u.Name != upload.Name {
+				continue
 			}
+			list[idx] = upload
+			if u.key == "" || u.key != upload.key {
+				dropped = append(dropped, u)
+				writers = s.detachWritersLocked(dropped)
+			}
+			replaced = true
+			break
 		}
 	}
 	if !replaced {
-		s.uploads[config] = append(s.uploads[config], upload)
+		s.uploads[config] = append(list, upload)
 	}
 	s.uploadMu.Unlock()
 	s.dropUploads(dropped, writers)
+}
+
+// uploadIndex returns the index of the entry upload is, or is a copy of, or
+// -1.
+func uploadIndex(list []*Upload, upload *Upload) int {
+	for idx, u := range list {
+		if u == upload || (upload.id != 0 && u.id == upload.id) {
+			return idx
+		}
+	}
+	return -1
+}
+
+// adoptFile takes what the server knows of the file from cur, the entry
+// upload is a copy of.
+func (u *Upload) adoptFile(cur *Upload) {
+	u.id = cur.id
+	u.key = cur.key
+	u.store = cur.store
+	u.kept = cur.kept
+	u.ref = cur.ref
+	u.wsRef = cur.wsRef
+	u.bytesRead = cur.bytesRead
+	u.Progress = cur.Progress
+	u.Size = cur.Size
+	u.Type = cur.Type
+}
+
+// releaseFile forgets the file of a copy whose entry is gone.
+func (u *Upload) releaseFile() {
+	u.key = ""
+	u.store = nil
+	u.kept = false
+	u.ref = 0
+	u.wsRef = 0
+	u.bytesRead = 0
+}
+
+// nextUploadIDLocked returns an id for a new entry.
+func (s *Socket) nextUploadIDLocked() uint64 {
+	s.uploadSeq++
+	return s.uploadSeq
 }
 
 // ClearUploads clears this sockets upload map, removing staged files.
@@ -112,7 +167,8 @@ func (s *Socket) ClearUploads() {
 }
 
 // ClearUpload clears a specific upload from this socket, removing its staged
-// file.
+// file. upload is the entry, or a copy of it as Uploads returns; an upload
+// made by the application clears the first entry of the same name.
 func (s *Socket) ClearUpload(config string, upload *Upload) {
 	s.uploadMu.Lock()
 	if s.uploads == nil {
@@ -120,12 +176,19 @@ func (s *Socket) ClearUpload(config string, upload *Upload) {
 		return
 	}
 	var dropped []*Upload
-	for idx, u := range s.uploads[config] {
-		if u == upload || (upload.Name != "" && u.Name == upload.Name) {
-			s.uploads[config] = slices.Delete(s.uploads[config], idx, idx+1)
-			dropped = append(dropped, u)
-			break
+	list := s.uploads[config]
+	idx := uploadIndex(list, upload)
+	if idx < 0 && upload.id == 0 && upload.Name != "" {
+		for i, u := range list {
+			if u.Name == upload.Name {
+				idx = i
+				break
+			}
 		}
+	}
+	if idx >= 0 {
+		dropped = append(dropped, list[idx])
+		s.uploads[config] = slices.Delete(list, idx, idx+1)
 	}
 	writers := s.detachWritersLocked(dropped)
 	s.uploadMu.Unlock()
@@ -158,6 +221,13 @@ func (s *Socket) replaceValidatedUploads(next UploadContext) {
 			}
 			if !kept {
 				dropped = append(dropped, old)
+			}
+		}
+	}
+	for _, list := range next {
+		for _, u := range list {
+			if u.id == 0 {
+				u.id = s.nextUploadIDLocked()
 			}
 		}
 	}
@@ -200,13 +270,23 @@ func (s *Socket) detachWritersLocked(uploads []*Upload) []*wsUpload {
 }
 
 // dropUploads discards uploads and writers like discardUploads, and tells the
-// client that each file it was still sending has been cancelled, so it stops
-// waiting for it. It must be called without uploadMu held.
+// client that each file it sent, or is still sending, has been cancelled, so
+// a batch that has not been submitted yet fails instead of being submitted
+// without it. It must be called without uploadMu held.
 func (s *Socket) dropUploads(uploads []*Upload, writers []*wsUpload) {
 	discardUploads(uploads, writers)
-	replies := make([]uploadReply, 0, len(writers))
+	replies := make([]uploadReply, 0, len(writers)+len(uploads))
+	told := map[uint32]bool{}
 	for _, w := range writers {
+		told[w.ref] = true
 		replies = append(replies, uploadReply{Ref: w.ref, Error: (&UploadError{additional: w.info.Name, err: ErrUploadCancelled}).Error()})
+	}
+	for _, u := range uploads {
+		if u.wsRef == 0 || told[u.wsRef] {
+			continue
+		}
+		told[u.wsRef] = true
+		replies = append(replies, uploadReply{Ref: u.wsRef, Error: (&UploadError{additional: u.Name, err: ErrUploadCancelled}).Error()})
 	}
 	sendUploadReplies(s, replies)
 }

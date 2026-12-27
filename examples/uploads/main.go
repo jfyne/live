@@ -35,16 +35,19 @@ type model struct {
 // customError formats upload validation errors.
 func customError(u *live.Upload, err error) string {
 	var msg []string
+	text := err.Error()
 	if u.Name != "" {
 		msg = append(msg, u.Name)
+		// Errors about a file received over the websocket already name it.
+		text = strings.TrimPrefix(text, u.Name+": ")
 	}
 	switch {
 	case errors.Is(err, live.ErrUploadTooLarge):
-		msg = append(msg, "This is a custom too large message: "+err.Error())
+		msg = append(msg, "This is a custom too large message: "+text)
 	case errors.Is(err, live.ErrUploadTooManyFiles):
-		msg = append(msg, "This is a custom too many files message: "+err.Error())
+		msg = append(msg, "This is a custom too many files message: "+text)
 	default:
-		msg = append(msg, err.Error())
+		msg = append(msg, text)
 	}
 	return strings.Join(msg, " - ")
 }
